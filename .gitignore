@@ -1,0 +1,12 @@
+/target
+
+# Local configuration and runtime output.
+.env
+.env.*
+!.env.example
+*.log
+
+# TLS identities must be supplied outside version control.
+*.key
+*.pem
+*.p12

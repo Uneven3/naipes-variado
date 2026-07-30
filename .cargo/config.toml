@@ -1,0 +1,4 @@
+[build]
+# The parent workspace supplies the shared `build-dir`; only final artifacts
+# stay local to this game.
+target-dir = "target"

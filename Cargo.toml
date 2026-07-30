@@ -1,0 +1,20 @@
+[package]
+name = "naipes-bevy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bevy = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+uneven_multiplayer_bevy = { path = "crates/uneven_multiplayer_bevy" }
+uneven_multiplayer_protocol = { path = "crates/uneven_multiplayer_protocol" }
+uneven_multiplayer_server = { path = "crates/uneven_multiplayer_server" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[lib]
+name = "naipes_bevy"
+path = "src/lib.rs"

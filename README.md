@@ -1,0 +1,79 @@
+# Naipes Bevy — Truco Argentino
+
+Port a Rust + Bevy 0.19 del juego de Truco Argentino ubicado originalmente en
+`fbeltran/phaser-1`.
+
+## Ejecutar
+
+```bash
+cargo run
+```
+
+El juego se controla con mouse o touch:
+
+- elegí una carta para tirarla;
+- usá los botones de la parte inferior para cantar o responder;
+- `Esc` vuelve al menú.
+
+Se puede jugar a 15 o 30 puntos contra una IA básica, en modo estricto o con
+mentira. En el segundo modo es posible ocultar una flor para jugar el envido y
+pedir que el rival muestre la mano si se sospecha una flor no declarada.
+
+### Modos
+
+- **Estricto:** la simulación conoce las manos, obliga a cantar la flor antes
+  de jugar y no permite que quien la tiene inicie un envido.
+- **Con mentira:** se puede ocultar una flor, jugar el envido y continuar. El
+  rival puede pedir que se muestre la mano y el reclamo también puede ser
+  falso.
+
+El envido se puede iniciar durante toda la primera baza. Si la persona ya
+tiró y la IA está esperando para jugar, los botones de envido siguen
+disponibles para interrumpir esa espera.
+
+### Multiplayer 1v1
+
+El primer vertical slice online usa un servidor autoritativo para una sola
+partida a 15, en modo estricto.
+
+Arrancá el servidor:
+
+```bash
+cargo run -p naipes_server
+```
+
+Después abrí dos clientes y elegí `Online 1v1 · A 15` en ambos:
+
+```bash
+NAIPES_PLAYER_NAME=Alice cargo run -p naipes-bevy
+NAIPES_PLAYER_NAME=Bob cargo run -p naipes-bevy
+```
+
+El cliente nativo usa por defecto `wss://127.0.0.1:25570`. Se puede cambiar
+con `NAIPES_SERVER_URL`. El certificado autofirmado se acepta únicamente en
+clientes nativos de desarrollo; navegador/WASM requiere un certificado
+público confiable.
+
+Los logs multiplayer arrancan en perfil `normal` y se filtran por contexto:
+
+```bash
+UNEVEN_MP_LOG=session,command cargo run -p naipes_server
+UNEVEN_MP_LOG=wire cargo run -p naipes-bevy
+```
+
+Perfiles, categorías, campos y configuración para WASM están documentados en
+[Multiplayer](docs/MULTIPLAYER.md#debug-y-logs).
+
+## Verificación
+
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo check --release
+```
+
+Documentación:
+
+- [Reglas implementadas y decisiones pendientes](docs/RULES.md)
+- [Arquitectura](docs/ARCHITECTURE.md)
+- [Multiplayer](docs/MULTIPLAYER.md)

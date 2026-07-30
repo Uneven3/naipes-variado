@@ -1,0 +1,11 @@
+[package]
+name = "uneven_multiplayer_server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+rand = { workspace = true }
+serde = { workspace = true }
+tracing = "0.1"
+uneven_multiplayer_protocol = { path = "../uneven_multiplayer_protocol" }

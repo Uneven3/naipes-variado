@@ -1,0 +1,15 @@
+[package]
+name = "uneven_multiplayer_bevy"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aeronet = "0.21"
+aeronet_websocket = { version = "0.21", features = ["client"] }
+bevy = { workspace = true }
+serde = { workspace = true }
+uneven_multiplayer_protocol = { path = "../uneven_multiplayer_protocol" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+web-sys = { workspace = true, features = ["Location", "Window"] }
