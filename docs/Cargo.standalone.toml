@@ -1,0 +1,45 @@
+# Workspace contenedor para compilar un clon fuera del monorepo de Uneven.
+# Copiar este archivo como Cargo.toml en el directorio padre del clon.
+
+[workspace]
+resolver = "3"
+members = [
+    "naipes-bevy",
+    "naipes-bevy/crates/naipes_server",
+    "naipes-bevy/crates/uneven_multiplayer_bevy",
+    "naipes-bevy/crates/uneven_multiplayer_protocol",
+    "naipes-bevy/crates/uneven_multiplayer_server",
+]
+default-members = ["naipes-bevy"]
+
+[workspace.package]
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+rust-version = "1.97"
+version = "0.1.0"
+
+[workspace.dependencies]
+bevy = { version = "0.19", features = ["android-native-activity", "debug", "wav"] }
+getrandom = "0.3"
+rand = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+web-sys = "0.3"
+
+# Bevy recompila el juego con rapidez y mantiene optimizadas sus dependencias.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = true
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+strip = true

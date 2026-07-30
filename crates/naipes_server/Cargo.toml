@@ -3,6 +3,8 @@ name = "naipes_server"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Uneven3/naipes-variado"
 
 [dependencies]
 aeronet = "0.21"

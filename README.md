@@ -1,7 +1,40 @@
 # Naipes Bevy — Truco Argentino
 
 Port a Rust + Bevy 0.19 del juego de Truco Argentino ubicado originalmente en
-`fbeltran/phaser-1`.
+`fbeltran/phaser-1`. Incluye partidas locales contra la IA y un primer modo
+multiplayer 1v1 con servidor autoritativo.
+
+## Requisitos
+
+- Rust estable 1.97 o posterior, instalado mediante
+  [rustup](https://rustup.rs/).
+- Las dependencias nativas que Bevy requiere para la plataforma; consultar la
+  [guía oficial de configuración de Bevy](https://bevy.org/learn/quick-start/getting-started/setup/).
+
+## Clonar como proyecto independiente
+
+Los manifiestos de este repositorio heredan versiones y dependencias de un
+workspace de Cargo. En el monorepo de desarrollo, dicho workspace es
+`uneven/Cargo.toml`. Para compilar un clon independiente sin modificar los
+archivos versionados, creá un workspace contenedor y copiá el manifiesto
+incluido:
+
+```bash
+mkdir naipes-standalone
+cd naipes-standalone
+git clone git@github.com:Uneven3/naipes-variado.git naipes-bevy
+cp naipes-bevy/docs/Cargo.standalone.toml Cargo.toml
+cd naipes-bevy
+cargo run
+```
+
+También podés clonar por HTTPS reemplazando la URL por
+`https://github.com/Uneven3/naipes-variado.git`.
+
+El `Cargo.toml` copiado queda fuera del repositorio. No agregues una sección
+`[workspace]` al manifiesto raíz de `naipes-bevy`: eso impediría que este
+proyecto siga siendo miembro del workspace compartido en la máquina de
+desarrollo.
 
 ## Ejecutar
 
@@ -89,3 +122,9 @@ Documentación:
 - [Arquitectura](docs/ARCHITECTURE.md)
 - [Multiplayer](docs/MULTIPLAYER.md)
 - [Slices verticales del MVP](docs/MVP_SLICES.md)
+
+## Licencia
+
+El código se distribuye bajo la
+[GNU General Public License v3.0 o posterior](LICENSE). La fuente Roboto
+incluida en `assets/fonts/` conserva su propia licencia Apache 2.0.
