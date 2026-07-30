@@ -1,3 +1,4 @@
+mod layout;
 mod menu;
 mod table;
 mod theme;
@@ -10,15 +11,23 @@ pub struct PresentationPlugin;
 
 impl Plugin for PresentationPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<table::UiDirty>()
-            .add_systems(Startup, setup_camera)
+        app.init_resource::<layout::UiLayout>()
+            .init_resource::<table::UiDirty>()
+            .add_systems(Startup, (theme::install_default_font, setup_camera))
+            .add_systems(PreUpdate, layout::update_ui_layout)
             .add_systems(OnEnter(AppState::Menu), menu::spawn_menu)
             .add_systems(
                 Update,
-                (menu::handle_menu_buttons, theme::update_button_colors)
+                (
+                    menu::rebuild_menu,
+                    menu::handle_menu_buttons,
+                    theme::update_button_colors,
+                )
+                    .chain()
                     .run_if(in_state(AppState::Menu)),
             )
             .add_systems(OnEnter(AppState::Jugando), table::spawn_game)
+            .add_systems(OnExit(AppState::Jugando), table::leave_multiplayer)
             .add_systems(
                 Update,
                 (

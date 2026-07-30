@@ -6,13 +6,14 @@ use crate::{
     model::{ModoJuego, ObjetivoPartida},
     network::{TRUCO_GAME_ID, TrucoView},
     presentation::{
+        layout::UiLayout,
         table::GameRuntime,
         theme::{self, ButtonPalette, CREAM, FELT_DARK, GOLD},
     },
 };
 
 #[derive(Component)]
-struct MenuRoot;
+pub(super) struct MenuRoot;
 
 #[derive(Component, Debug, Clone, Copy)]
 pub struct StartGame {
@@ -24,7 +25,26 @@ pub struct StartGame {
 type MenuButtonQuery<'w, 's> =
     Query<'w, 's, (&'static Interaction, &'static StartGame), (Changed<Interaction>, With<Button>)>;
 
-pub fn spawn_menu(mut commands: Commands) {
+pub fn spawn_menu(mut commands: Commands, layout: Res<UiLayout>) {
+    spawn_menu_root(&mut commands, &layout);
+}
+
+pub fn rebuild_menu(
+    mut commands: Commands,
+    layout: Res<UiLayout>,
+    roots: Query<Entity, With<MenuRoot>>,
+) {
+    if !layout.is_changed() {
+        return;
+    }
+    for entity in &roots {
+        commands.entity(entity).despawn();
+    }
+    spawn_menu_root(&mut commands, &layout);
+}
+
+fn spawn_menu_root(commands: &mut Commands, layout: &UiLayout) {
+    let compact = layout.class != super::layout::LayoutClass::WideLandscape;
     commands
         .spawn((
             MenuRoot,
@@ -35,24 +55,51 @@ pub fn spawn_menu(mut commands: Commands) {
                 flex_direction: FlexDirection::Column,
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
-                row_gap: Val::Px(24.0),
+                row_gap: Val::Px(layout.px(24.0).max(10.0)),
+                padding: UiRect::all(Val::Px(layout.px(20.0).max(10.0))),
+                overflow: Overflow::clip(),
                 ..default()
             },
             BackgroundColor(FELT_DARK),
         ))
         .with_children(|root| {
-            root.spawn(theme::text("TRUCO ARGENTINO", 58.0, GOLD));
-            root.spawn(theme::text(
-                "Naipes españoles · Vos contra la máquina",
-                22.0,
-                CREAM,
+            root.spawn((
+                theme::text(
+                    "TRUCO ARGENTINO",
+                    layout.font(if compact { 48.0 } else { 58.0 }),
+                    GOLD,
+                ),
+                TextLayout::justify(Justify::Center),
+                Node {
+                    max_width: Val::Percent(100.0),
+                    ..default()
+                },
+            ));
+            root.spawn((
+                theme::text(
+                    "Naipes españoles · Partidas locales y online",
+                    layout.font(22.0),
+                    CREAM,
+                ),
+                TextLayout::justify(Justify::Center),
+                Node {
+                    max_width: Val::Percent(100.0),
+                    ..default()
+                },
             ));
             root.spawn((
                 Node {
                     flex_direction: FlexDirection::Column,
-                    column_gap: Val::Px(18.0),
-                    row_gap: Val::Px(12.0),
-                    margin: UiRect::top(Val::Px(20.0)),
+                    width: if compact {
+                        Val::Percent(94.0)
+                    } else {
+                        Val::Auto
+                    },
+                    max_width: Val::Px(layout.px(520.0).max(300.0)),
+                    align_items: AlignItems::Center,
+                    column_gap: Val::Px(layout.px(18.0)),
+                    row_gap: Val::Px(layout.px(12.0).max(7.0)),
+                    margin: UiRect::top(Val::Px(layout.px(20.0).max(6.0))),
                     ..default()
                 },
                 BackgroundColor(Color::NONE),
@@ -71,6 +118,7 @@ pub fn spawn_menu(mut commands: Commands) {
                         },
                         &format!("A {puntos} · Estricto"),
                         ButtonPalette::PRIMARY,
+                        layout,
                     );
                     theme::spawn_button(
                         buttons,
@@ -81,6 +129,7 @@ pub fn spawn_menu(mut commands: Commands) {
                         },
                         &format!("A {puntos} · Con mentira"),
                         ButtonPalette::ACCEPT,
+                        layout,
                     );
                 }
                 theme::spawn_button(
@@ -92,12 +141,20 @@ pub fn spawn_menu(mut commands: Commands) {
                     },
                     "Online 1v1 · A 15",
                     ButtonPalette::PRIMARY,
+                    layout,
                 );
             });
-            root.spawn(theme::text(
-                "Elegí una carta o un canto con mouse/touch · Esc vuelve al menú",
-                15.0,
-                Color::srgb(0.68, 0.74, 0.69),
+            root.spawn((
+                theme::text(
+                    "Elegí una carta o un canto con mouse/touch · Esc vuelve al menú",
+                    layout.font(15.0),
+                    Color::srgb(0.68, 0.74, 0.69),
+                ),
+                TextLayout::justify(Justify::Center),
+                Node {
+                    max_width: Val::Percent(100.0),
+                    ..default()
+                },
             ));
         });
 }

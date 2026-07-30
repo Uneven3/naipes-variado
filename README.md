@@ -15,6 +15,10 @@ El juego se controla con mouse o touch:
 - usá los botones de la parte inferior para cantar o responder;
 - `Esc` vuelve al menú.
 
+La interfaz se adapta al tamaño y orientación de la ventana. Usa Roboto
+Regular incluida en `assets/fonts/`, por lo que los acentos, signos y nombres
+de jugadores no dependen de una fuente del sistema.
+
 Se puede jugar a 15 o 30 puntos contra una IA básica, en modo estricto o con
 mentira. En el segundo modo es posible ocultar una flor para jugar el envido y
 pedir que el rival muestre la mano si se sospecha una flor no declarada.

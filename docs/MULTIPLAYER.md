@@ -16,6 +16,7 @@
 Define tipos compartidos que no dependen de Bevy ni de un juego:
 
 - `ConnectionId`, `PlayerId`, `SeatId` y `Revision`;
+- roster nominal con jugador, asiento y nombre sanitizado;
 - handshake con `game_id`, versión de protocolo y versión del build;
 - comandos identificados y asociados a una revisión;
 - bienvenida, espera, snapshots, rechazos y estado de pares;
@@ -32,7 +33,7 @@ trait AuthoritativeGame {
     type View;
 
     fn descriptor() -> GameDescriptor;
-    fn create(roster: &[PlayerId]) -> Self;
+    fn create(roster: &[PlayerInfo]) -> Self;
     fn apply(
         &mut self,
         player: PlayerId,
@@ -44,6 +45,10 @@ trait AuthoritativeGame {
 
 La interfaz admite ampliar el máximo a cuatro jugadores sin introducir
 conceptos de Truco, equipos o IA en la capa común.
+
+El servidor publica `Roster` antes del primer snapshot. Los juegos reciben ese
+mismo roster al crearse, de modo que nombres como Alice y Bob no se convierten
+en conceptos heredados del modo local (`Vos`/`IA`).
 
 ### `uneven_multiplayer_bevy`
 
@@ -68,6 +73,14 @@ entidad de sesión a un `ConnectionId` y entrega mensajes al núcleo común.
 - el último mensaje de la partida.
 
 La mano rival se elimina antes de cruzar la red.
+
+Si una conexión desaparece, el servidor pausa los comandos y envía
+`PeerConnection { connected: false }` a quienes permanecen. El cliente conserva
+el roster para poder mostrar, por ejemplo, “Bob se desconectó o se retiró. La
+partida queda pausada”. Volver al menú o presionar `Esc` cierra deliberadamente
+la sesión; cerrar la aplicación o perder la red produce el mismo aviso seguro.
+Al reconectarse el asiento reservado, se publica `connected: true` y la partida
+puede continuar.
 
 ## Debug y logs
 
@@ -141,6 +154,8 @@ cliente                        servidor
    │ Hello(game/version)          │
    ├─────────────────────────────>│
    │ Welcome(asiento/token)       │
+   │<─────────────────────────────┤
+   │ Roster(jugadores/nombres)    │
    │<─────────────────────────────┤
    │ Waiting                      │
    │<─────────────────────────────┤

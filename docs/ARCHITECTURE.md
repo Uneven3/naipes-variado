@@ -24,6 +24,7 @@ crear una ventana ni un `App`.
 
 ```text
 assets/cartas/          PNG originales de la baraja española
+assets/fonts/           Roboto Regular y su licencia Apache 2.0
 src/
 ├── main.rs             composición de plugins y ventana
 ├── lib.rs              modelo y contrato de red compartidos con el servidor
@@ -34,7 +35,7 @@ src/
 │   ├── ronda.rs
 │   └── partida.rs
 ├── ai/                 decisiones del oponente
-└── presentation/       menú, mesa, botones, imágenes y flujo temporal
+└── presentation/       menú, mesa, layout responsive, tema y flujo temporal
 crates/
 ├── uneven_multiplayer_protocol/ mensajes y tipos independientes del juego
 ├── uneven_multiplayer_server/   núcleo autoritativo de una partida
@@ -80,6 +81,12 @@ atrasadas se rechazan.
 rival antes de serializar. Sólo conserva una mano rival cuando una regla
 resuelta exige mostrarla. El diseño completo y las fases del host LAN están
 en [`MULTIPLAYER.md`](MULTIPLAYER.md).
+
+El roster multiplayer asigna los nombres sanitizados del handshake a los dos
+asientos lógicos del modelo. La UI usa esos nombres para marcador, mano,
+mensajes y avisos de presencia; `Vos`/`IA` queda limitado al modo local. Una
+caída o salida voluntaria pausa la interacción mediante `PeerConnection`, sin
+mutar la revisión de la partida.
 
 Los tipos cerrados del dominio también evitan estados primitivos inválidos:
 
@@ -138,8 +145,19 @@ política separada para elegir entre ellas. En modo con mentira:
 
 ## Alcance visual
 
-Se reutilizan los 41 PNG del original. La interfaz es responsiva mediante
-Bevy UI y admite mouse/touch. El port prioriza que el juego completo sea
-jugable y testeable. Permanecen como mejoras los mismos elementos de polish
-que `phaser-1/AHORA.md` dejaba pendientes: audio, fichas animadas, partículas,
-perfiles de rival y una IA con faroles configurables.
+Se reutilizan los 41 PNG del original. Todo el texto usa Roboto Regular
+incluida en el binario, con cobertura de español, símbolos y nombres de
+jugadores; no se depende de las fuentes instaladas en el dispositivo.
+
+`UiLayout` calcula una única geometría desde el viewport lógico actual y
+clasifica la interfaz como vertical compacta, horizontal compacta o
+horizontal amplia. Menú y mesa consumen esa misma escala. Al redimensionar o
+rotar la pantalla se reconstruye sólo el árbol visual, sin tocar el estado de
+la partida. Las cartas, fuentes, separaciones y objetivos táctiles tienen
+mínimos legibles para evitar que una ventana pequeña vuelva inutilizables los
+controles.
+
+El port prioriza que el juego completo sea jugable y testeable. Permanecen
+como mejoras los mismos elementos de polish que `phaser-1/AHORA.md` dejaba
+pendientes: audio, fichas animadas, partículas, perfiles de rival y una IA
+con faroles configurables.

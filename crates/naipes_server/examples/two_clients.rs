@@ -7,7 +7,8 @@ use naipes_bevy::{
 };
 use uneven_multiplayer_bevy::logging::{LogRole, multiplayer_log_plugin};
 use uneven_multiplayer_protocol::{
-    ClientMessage, Hello, PROTOCOL_VERSION, Revision, ServerMessage, decode, encode, log_target,
+    ClientMessage, Hello, PROTOCOL_VERSION, PlayerId, Revision, ServerMessage, decode, encode,
+    log_target,
 };
 
 #[derive(Component, Debug, Clone, Copy)]
@@ -17,6 +18,9 @@ struct SmokeClient(usize);
 struct SmokeState {
     sent_play: bool,
     revision_two_seen: [bool; 2],
+    roster_seen: [bool; 2],
+    second_client_closed: bool,
+    peer_disconnect_seen: bool,
     timeout: Timer,
 }
 
@@ -25,6 +29,9 @@ impl Default for SmokeState {
         Self {
             sent_play: false,
             revision_two_seen: [false; 2],
+            roster_seen: [false; 2],
+            second_client_closed: false,
+            peer_disconnect_seen: false,
             timeout: Timer::from_seconds(10.0, TimerMode::Once),
         }
     }
@@ -69,16 +76,27 @@ fn send_hello(mut clients: Query<(&SmokeClient, &mut Session), Added<Session>>) 
 }
 
 fn exchange(
-    mut clients: Query<(&SmokeClient, &mut Session)>,
+    mut commands: Commands,
+    mut clients: Query<(Entity, &SmokeClient, &mut Session)>,
     mut state: ResMut<SmokeState>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    for (client, mut session) in &mut clients {
+    let mut second_client_entity = None;
+    for (entity, client, mut session) in &mut clients {
         let incoming: Vec<_> = session.recv.drain(..).collect();
         for packet in incoming {
             let message: ServerMessage<TrucoView> =
                 decode(&packet.payload).expect("server message should decode");
             match message {
+                ServerMessage::Roster { players } => {
+                    let names: Vec<_> = players
+                        .iter()
+                        .map(|player| player.display_name.as_str())
+                        .collect();
+                    if names == ["Smoke 1", "Smoke 2"] {
+                        state.roster_seen[client.0] = true;
+                    }
+                }
                 ServerMessage::Snapshot {
                     revision: Revision(1),
                     view,
@@ -108,19 +126,33 @@ fn exchange(
                     );
                     state.revision_two_seen[client.0] = true;
                 }
+                ServerMessage::PeerConnection {
+                    player_id: PlayerId(1),
+                    connected: false,
+                } if client.0 == 0 => {
+                    state.peer_disconnect_seen = true;
+                }
                 ServerMessage::Rejected { code, message, .. } => {
                     panic!("server rejected smoke client: {code}: {message}");
                 }
                 _ => {}
             }
         }
+        if client.0 == 1 {
+            second_client_entity = Some(entity);
+        }
     }
-    if state.revision_two_seen.into_iter().all(|seen| seen) {
+    if state.revision_two_seen.into_iter().all(|seen| seen) && !state.second_client_closed {
+        let entity = second_client_entity.expect("second smoke client should still exist");
+        commands.entity(entity).despawn();
+        state.second_client_closed = true;
+    }
+    if state.roster_seen.into_iter().all(|seen| seen) && state.peer_disconnect_seen {
         info!(
             target: log_target::CLIENT,
             revision = 2,
             clients = 2,
-            "smoke test completed"
+            "smoke test completed with roster and peer disconnect"
         );
         exit.write(AppExit::Success);
     }

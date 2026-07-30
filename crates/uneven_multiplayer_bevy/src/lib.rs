@@ -1,11 +1,15 @@
 use std::marker::PhantomData;
 
-use aeronet::io::{Session, connection::Disconnected};
+use aeronet::io::{
+    Session,
+    connection::{Disconnect, Disconnected},
+};
 use aeronet_websocket::client::{ClientConfig, WebSocketClient, WebSocketClientPlugin};
 use bevy::prelude::*;
 use serde::{Serialize, de::DeserializeOwned};
 use uneven_multiplayer_protocol::{
-    ClientMessage, Hello, PlayerId, Revision, SeatId, ServerMessage, decode, encode, log_target,
+    ClientMessage, Hello, PlayerId, PlayerInfo, Revision, SeatId, ServerMessage, decode, encode,
+    log_target,
 };
 
 pub mod logging {
@@ -167,6 +171,12 @@ pub enum ConnectionStatus {
     Rejected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerConnectionChange {
+    pub player_id: PlayerId,
+    pub connected: bool,
+}
+
 #[derive(Resource)]
 pub struct MultiplayerClient<V: Send + Sync + 'static> {
     pub status: ConnectionStatus,
@@ -176,10 +186,14 @@ pub struct MultiplayerClient<V: Send + Sync + 'static> {
     pub revision: Revision,
     pub view: Option<V>,
     pub last_error: Option<String>,
+    pub players: Vec<PlayerInfo>,
+    pub last_peer_change: Option<PeerConnectionChange>,
+    pub peer_change_id: u64,
     settings: Option<ClientSettings>,
     next_command_id: u64,
     outbox: Vec<Vec<u8>>,
     hello_sent: bool,
+    disconnect_requested: bool,
 }
 
 impl<V: Send + Sync + 'static> Default for MultiplayerClient<V> {
@@ -192,10 +206,14 @@ impl<V: Send + Sync + 'static> Default for MultiplayerClient<V> {
             revision: Revision::default(),
             view: None,
             last_error: None,
+            players: Vec::new(),
+            last_peer_change: None,
+            peer_change_id: 0,
             settings: None,
             next_command_id: 1,
             outbox: Vec::new(),
             hello_sent: false,
+            disconnect_requested: false,
         }
     }
 }
@@ -214,8 +232,30 @@ impl<V: Send + Sync + 'static> MultiplayerClient<V> {
         self.status = ConnectionStatus::Connecting;
         self.last_error = None;
         self.view = None;
+        self.last_peer_change = None;
         self.hello_sent = false;
+        self.disconnect_requested = false;
         self.outbox.clear();
+    }
+
+    pub fn disconnect(&mut self) {
+        if self.status == ConnectionStatus::Disconnected {
+            return;
+        }
+        info!(
+            target: log_target::SESSION,
+            player_id = self.player_id.map(|id| id.0),
+            revision = self.revision.0,
+            "client requested to leave multiplayer session"
+        );
+        self.disconnect_requested = true;
+        self.outbox.clear();
+    }
+
+    pub fn player(&self, player_id: PlayerId) -> Option<&PlayerInfo> {
+        self.players
+            .iter()
+            .find(|player| player.player_id == player_id)
     }
 
     pub fn send_command<C: Serialize>(&mut self, command: C) -> Result<(), String> {
@@ -279,7 +319,12 @@ where
             .add_observer(on_disconnected::<V>)
             .add_systems(
                 Update,
-                (begin_connection::<V>, exchange_messages::<C, V>).chain(),
+                (
+                    begin_connection::<V>,
+                    exchange_messages::<C, V>,
+                    end_connection::<V>,
+                )
+                    .chain(),
             );
     }
 }
@@ -415,6 +460,19 @@ fn exchange_messages<C, V>(
     }
 }
 
+fn end_connection<V: Send + Sync + 'static>(
+    mut commands: Commands,
+    client: Res<MultiplayerClient<V>>,
+    endpoints: Query<Entity, With<aeronet::io::SessionEndpoint>>,
+) {
+    if !client.disconnect_requested {
+        return;
+    }
+    for entity in &endpoints {
+        commands.trigger(Disconnect::new(entity, "player left match"));
+    }
+}
+
 fn apply_server_message<V: Send + Sync + 'static>(
     client: &mut MultiplayerClient<V>,
     message: ServerMessage<V>,
@@ -449,6 +507,14 @@ fn apply_server_message<V: Send + Sync + 'static>(
                 "waiting for players"
             );
         }
+        ServerMessage::Roster { players } => {
+            debug!(
+                target: log_target::SESSION,
+                players = players.len(),
+                "player roster updated"
+            );
+            client.players = players;
+        }
         ServerMessage::PeerConnection {
             player_id,
             connected,
@@ -458,6 +524,11 @@ fn apply_server_message<V: Send + Sync + 'static>(
             } else {
                 ConnectionStatus::Waiting
             };
+            client.peer_change_id = client.peer_change_id.saturating_add(1);
+            client.last_peer_change = Some(PeerConnectionChange {
+                player_id,
+                connected,
+            });
             info!(
                 target: log_target::SESSION,
                 player_id = player_id.0,
@@ -506,15 +577,102 @@ fn on_disconnected<V: Send + Sync + 'static>(
     _trigger: On<Disconnected>,
     mut client: ResMut<MultiplayerClient<V>>,
 ) {
-    warn!(
-        target: log_target::SESSION,
-        player_id = client.player_id.map(|id| id.0),
-        revision = client.revision.0,
-        "transport disconnected"
-    );
+    if client.disconnect_requested {
+        info!(
+            target: log_target::SESSION,
+            player_id = client.player_id.map(|id| id.0),
+            revision = client.revision.0,
+            "client left multiplayer session"
+        );
+    } else {
+        warn!(
+            target: log_target::SESSION,
+            player_id = client.player_id.map(|id| id.0),
+            revision = client.revision.0,
+            "transport disconnected unexpectedly"
+        );
+    }
     client.status = ConnectionStatus::Disconnected;
-    client
-        .last_error
-        .get_or_insert_with(|| "Connection closed".to_owned());
+    client.view = None;
+    if client.disconnect_requested {
+        client.last_error = None;
+    } else {
+        client
+            .last_error
+            .get_or_insert_with(|| "Connection closed".to_owned());
+    }
+    client.disconnect_requested = false;
     client.hello_sent = false;
+}
+
+#[cfg(test)]
+mod client_tests {
+    use super::*;
+
+    #[test]
+    fn roster_and_peer_disconnect_are_exposed_to_the_game_ui() {
+        let mut client = MultiplayerClient::<()>::default();
+        apply_server_message(
+            &mut client,
+            ServerMessage::Roster {
+                players: vec![
+                    PlayerInfo {
+                        player_id: PlayerId(0),
+                        seat_id: SeatId(0),
+                        display_name: "Alice".to_owned(),
+                    },
+                    PlayerInfo {
+                        player_id: PlayerId(1),
+                        seat_id: SeatId(1),
+                        display_name: "Bob".to_owned(),
+                    },
+                ],
+            },
+        );
+        apply_server_message(
+            &mut client,
+            ServerMessage::PeerConnection {
+                player_id: PlayerId(1),
+                connected: false,
+            },
+        );
+
+        assert_eq!(
+            client
+                .player(PlayerId(1))
+                .map(|player| player.display_name.as_str()),
+            Some("Bob")
+        );
+        assert_eq!(
+            client.last_peer_change,
+            Some(PeerConnectionChange {
+                player_id: PlayerId(1),
+                connected: false,
+            })
+        );
+        assert_eq!(client.peer_change_id, 1);
+        assert_eq!(client.status, ConnectionStatus::Waiting);
+    }
+
+    #[test]
+    fn requested_disconnect_gracefully_despawns_the_session() {
+        let mut app = App::new();
+        app.add_plugins(aeronet::io::AeronetIoPlugin)
+            .init_resource::<MultiplayerClient<()>>()
+            .add_observer(on_disconnected::<()>)
+            .add_systems(Update, end_connection::<()>);
+        let endpoint = app.world_mut().spawn(aeronet::io::SessionEndpoint).id();
+        {
+            let mut client = app.world_mut().resource_mut::<MultiplayerClient<()>>();
+            client.status = ConnectionStatus::Connected;
+            client.disconnect();
+        }
+
+        app.update();
+
+        let client = app.world().resource::<MultiplayerClient<()>>();
+        assert_eq!(client.status, ConnectionStatus::Disconnected);
+        assert!(client.last_error.is_none());
+        assert!(app.world().get_entity(endpoint).is_err());
+    }
 }

@@ -237,6 +237,13 @@ mod tests {
     #[test]
     fn rechazo_de_retruco_paga_el_truco_ya_aceptado() {
         let mut partida = Partida::new(ObjetivoPartida::Quince, ModoJuego::Estricto);
+        partida.ronda = Ronda::new(
+            [
+                vec![c(7, Palo::Oros), c(6, Palo::Copas), c(4, Palo::Bastos)],
+                vec![c(5, Palo::Copas), c(4, Palo::Oros), c(12, Palo::Bastos)],
+            ],
+            Jugador::Humano,
+        );
         partida
             .aplicar(Jugador::Humano, Accion::CantarTruco)
             .unwrap();
@@ -253,6 +260,13 @@ mod tests {
     #[test]
     fn la_mano_alterna_entre_rondas() {
         let mut partida = Partida::new(ObjetivoPartida::Quince, ModoJuego::Estricto);
+        partida.ronda = Ronda::new(
+            [
+                vec![c(7, Palo::Oros), c(6, Palo::Copas), c(4, Palo::Bastos)],
+                vec![c(5, Palo::Copas), c(4, Palo::Oros), c(12, Palo::Bastos)],
+            ],
+            Jugador::Humano,
+        );
         partida
             .aplicar(Jugador::Humano, Accion::IrseAlMazo)
             .unwrap();

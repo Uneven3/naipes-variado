@@ -1,6 +1,6 @@
 use bevy::log::{debug, info};
 use serde::{Deserialize, Serialize};
-use uneven_multiplayer_protocol::{GameDescriptor, PlayerId, log_target};
+use uneven_multiplayer_protocol::{GameDescriptor, PlayerId, PlayerInfo, log_target};
 use uneven_multiplayer_server::{AuthoritativeGame, GameRejection};
 
 use crate::model::{Accion, Jugador, ModoJuego, ObjetivoPartida, Partida, partida::Premio};
@@ -19,6 +19,7 @@ pub struct TrucoView {
 #[derive(Debug)]
 pub struct TrucoGame {
     partida: Partida,
+    player_names: [String; 2],
     message: String,
 }
 
@@ -34,13 +35,17 @@ impl TrucoGame {
         }
     }
 
-    fn describe_awards(premios: &[Premio]) -> String {
+    fn player_name(&self, player: Jugador) -> &str {
+        &self.player_names[player.indice()]
+    }
+
+    fn describe_awards(&self, premios: &[Premio]) -> String {
         premios
             .iter()
             .map(|premio| {
                 format!(
                     "{} suma {} {}",
-                    premio.ganador.nombre(),
+                    self.player_name(premio.ganador),
                     premio.puntos,
                     if premio.puntos == 1 {
                         "punto"
@@ -89,18 +94,27 @@ impl AuthoritativeGame for TrucoGame {
         GameDescriptor::new(TRUCO_GAME_ID, 2, 2)
     }
 
-    fn create(_roster: &[PlayerId]) -> Self {
+    fn create(roster: &[PlayerInfo]) -> Self {
+        let mut player_names = ["Jugador 1".to_owned(), "Jugador 2".to_owned()];
+        for player in roster {
+            if let Ok(jugador) = Self::jugador(player.player_id) {
+                player_names[jugador.indice()] = player.display_name.clone();
+            }
+        }
+        let partida = Partida::new(ObjetivoPartida::Quince, ModoJuego::Estricto);
+        let message = format!("{} es mano.", player_names[partida.mano.indice()]);
         info!(
             target: log_target::GAME,
             game_id = TRUCO_GAME_ID,
-            players = _roster.len(),
+            players = roster.len(),
             target_score = 15,
             mode = "strict",
             "Truco match created"
         );
         Self {
-            partida: Partida::new(ObjetivoPartida::Quince, ModoJuego::Estricto),
-            message: "Partida conectada. Jugador 1 es mano.".to_owned(),
+            partida,
+            player_names,
+            message,
         }
     }
 
@@ -109,11 +123,11 @@ impl AuthoritativeGame for TrucoGame {
         debug!(
             target: log_target::GAME,
             player_id = player.0,
-            player = jugador.nombre(),
+            player = self.player_name(jugador),
             action = ?command,
             "applying Truco action"
         );
-        let action_description = format!("{}: {command:?}", jugador.nombre());
+        let action_description = format!("{}: {command:?}", self.player_name(jugador));
         let premios = self.partida.aplicar(jugador, command).map_err(|error| {
             debug!(
                 target: log_target::GAME,
@@ -126,7 +140,7 @@ impl AuthoritativeGame for TrucoGame {
         self.message = if premios.is_empty() {
             action_description
         } else {
-            Self::describe_awards(&premios)
+            self.describe_awards(&premios)
         };
 
         if self.partida.ganador.is_none() && self.partida.ronda.terminada {
@@ -136,7 +150,7 @@ impl AuthoritativeGame for TrucoGame {
                 .map_err(|error| GameRejection::new("round_resolution", error.to_string()))?;
             self.message = format!(
                 "{} gana la ronda y suma {} {}",
-                premio.ganador.nombre(),
+                self.player_name(premio.ganador),
                 premio.puntos,
                 if premio.puntos == 1 {
                     "punto"
@@ -146,7 +160,7 @@ impl AuthoritativeGame for TrucoGame {
             );
             info!(
                 target: log_target::GAME,
-                winner = premio.ganador.nombre(),
+                winner = self.player_name(premio.ganador),
                 points = premio.puntos,
                 "Truco round resolved"
             );
@@ -163,15 +177,30 @@ impl AuthoritativeGame for TrucoGame {
 #[cfg(test)]
 mod tests {
     use uneven_multiplayer_protocol::{
-        ClientMessage, ConnectionId, Hello, PROTOCOL_VERSION, Revision, ServerMessage,
+        ClientMessage, ConnectionId, Hello, PROTOCOL_VERSION, Revision, SeatId, ServerMessage,
     };
     use uneven_multiplayer_server::SingleMatchServer;
 
     use super::*;
 
+    fn roster() -> Vec<PlayerInfo> {
+        vec![
+            PlayerInfo {
+                player_id: PlayerId(0),
+                seat_id: SeatId(0),
+                display_name: "Alice".to_owned(),
+            },
+            PlayerInfo {
+                player_id: PlayerId(1),
+                seat_id: SeatId(1),
+                display_name: "Bob".to_owned(),
+            },
+        ]
+    }
+
     #[test]
     fn each_view_hides_the_opponents_hand_and_initial_cards() {
-        let game = TrucoGame::create(&[PlayerId(0), PlayerId(1)]);
+        let game = TrucoGame::create(&roster());
         let first = game.view(Jugador::Humano);
         let second = game.view(Jugador::Ia);
 
@@ -188,11 +217,12 @@ mod tests {
         );
         assert_eq!(first.opponent_card_count, 3);
         assert_eq!(second.opponent_card_count, 3);
+        assert_eq!(first.message, "Alice es mano.");
     }
 
     #[test]
     fn server_rejects_a_card_from_the_other_players_hand() {
-        let mut game = TrucoGame::create(&[PlayerId(0), PlayerId(1)]);
+        let mut game = TrucoGame::create(&roster());
         let opponents_card = game.partida.ronda.manos[Jugador::Ia.indice()][0];
         let result = game.apply(PlayerId(0), Accion::Tirar(opponents_card));
         assert!(result.is_err());
@@ -222,6 +252,7 @@ mod tests {
                 _ => None,
             })
             .expect("first client should receive its initial snapshot");
+        assert_eq!(first_view.message, "Alice es mano.");
         let action = first_view
             .legal_actions
             .first()

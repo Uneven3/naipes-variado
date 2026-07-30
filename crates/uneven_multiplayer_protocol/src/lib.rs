@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 
 /// Stable tracing targets shared by every multiplayer layer.
 ///
@@ -27,6 +27,13 @@ pub struct SeatId(pub u8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Revision(pub u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlayerInfo {
+    pub player_id: PlayerId,
+    pub seat_id: SeatId,
+    pub display_name: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameDescriptor {
@@ -93,6 +100,9 @@ pub enum ServerMessage<V> {
         connected_players: u8,
         required_players: u8,
     },
+    Roster {
+        players: Vec<PlayerInfo>,
+    },
     PeerConnection {
         player_id: PlayerId,
         connected: bool,
@@ -117,6 +127,7 @@ impl<V> ServerMessage<V> {
         match self {
             Self::Welcome { .. } => "welcome",
             Self::Waiting { .. } => "waiting",
+            Self::Roster { .. } => "roster",
             Self::PeerConnection { .. } => "peer_connection",
             Self::Snapshot { .. } => "snapshot",
             Self::Rejected { .. } => "rejected",

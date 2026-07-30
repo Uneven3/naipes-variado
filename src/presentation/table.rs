@@ -10,7 +10,10 @@ use crate::{
         ronda::valor_querido_envido,
     },
     network::TrucoView,
-    presentation::theme::{self, ButtonPalette, CREAM, FELT, FELT_DARK, GOLD},
+    presentation::{
+        layout::{LayoutClass, UiLayout},
+        theme::{self, ButtonPalette, CREAM, FELT, FELT_DARK, GOLD},
+    },
 };
 
 const CARD_WIDTH: f32 = 76.0;
@@ -44,7 +47,9 @@ pub struct GameRuntime {
     viewer: Jugador,
     legal_actions: Vec<Accion>,
     opponent_card_count: u8,
+    player_names: [String; 2],
     network_revision: u64,
+    network_peer_change_id: u64,
 }
 
 impl GameRuntime {
@@ -64,7 +69,9 @@ impl GameRuntime {
             viewer: Jugador::Humano,
             legal_actions: Vec::new(),
             opponent_card_count: 3,
+            player_names: ["Vos".to_owned(), "IA".to_owned()],
             network_revision: 0,
+            network_peer_change_id: 0,
         }
     }
 
@@ -85,7 +92,9 @@ impl GameRuntime {
             viewer: Jugador::Humano,
             legal_actions: Vec::new(),
             opponent_card_count: 0,
+            player_names: ["Jugador 1".to_owned(), "Jugador 2".to_owned()],
             network_revision: 0,
+            network_peer_change_id: 0,
         }
     }
 
@@ -103,6 +112,10 @@ impl GameRuntime {
         } else {
             self.partida.ronda.manos[self.viewer.otro().indice()].len()
         }
+    }
+
+    fn player_name(&self, player: Jugador) -> &str {
+        &self.player_names[player.indice()]
     }
 
     fn aplicar(&mut self, jugador: Jugador, accion: Accion) {
@@ -170,8 +183,9 @@ pub fn spawn_game(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     runtime: Res<GameRuntime>,
+    layout: Res<UiLayout>,
 ) {
-    spawn_table(&mut commands, &asset_server, &runtime);
+    spawn_table(&mut commands, &asset_server, &runtime, &layout);
 }
 
 pub fn handle_game_buttons(
@@ -213,7 +227,9 @@ pub fn handle_game_buttons(
         }
         if let Some(nav) = nav {
             match nav {
-                NavAction::Menu => next_state.set(AppState::Menu),
+                NavAction::Menu => {
+                    next_state.set(AppState::Menu);
+                }
                 NavAction::Reiniciar => {
                     if !runtime.online {
                         *runtime =
@@ -223,6 +239,15 @@ pub fn handle_game_buttons(
                 }
             }
         }
+    }
+}
+
+pub fn leave_multiplayer(
+    runtime: Option<Res<GameRuntime>>,
+    mut multiplayer: ResMut<MultiplayerClient<TrucoView>>,
+) {
+    if runtime.is_some_and(|runtime| runtime.online) {
+        multiplayer.disconnect();
     }
 }
 
@@ -242,6 +267,11 @@ pub fn sync_multiplayer(
         runtime.viewer = view.viewer;
         runtime.legal_actions = view.legal_actions.clone();
         runtime.opponent_card_count = view.opponent_card_count;
+        for player in &multiplayer.players {
+            if let Some(name) = runtime.player_names.get_mut(usize::from(player.seat_id.0)) {
+                *name = player.display_name.clone();
+            }
+        }
         runtime.mensaje = view.message.clone();
         runtime.network_revision = multiplayer.revision.0;
         runtime.has_snapshot = true;
@@ -254,6 +284,25 @@ pub fn sync_multiplayer(
         };
         dirty.0 = true;
         return;
+    }
+
+    if multiplayer.peer_change_id != runtime.network_peer_change_id {
+        runtime.network_peer_change_id = multiplayer.peer_change_id;
+        if let Some(change) = multiplayer.last_peer_change
+            && Some(change.player_id) != multiplayer.player_id
+        {
+            let player_name = multiplayer
+                .player(change.player_id)
+                .map_or("El otro jugador", |player| player.display_name.as_str());
+            runtime.mensaje = peer_presence_message(player_name, change.connected);
+            runtime.flow = if change.connected && !runtime.legal_actions.is_empty() {
+                Flow::Humano
+            } else {
+                Flow::Red
+            };
+            dirty.0 = true;
+            return;
+        }
     }
 
     if !runtime.has_snapshot {
@@ -278,6 +327,14 @@ pub fn sync_multiplayer(
     {
         runtime.mensaje = error.clone();
         dirty.0 = true;
+    }
+}
+
+fn peer_presence_message(player_name: &str, connected: bool) -> String {
+    if connected {
+        format!("{player_name} volvió a conectarse. La partida puede continuar.")
+    } else {
+        format!("{player_name} se desconectó o se retiró. La partida queda pausada.")
     }
 }
 
@@ -332,20 +389,26 @@ pub fn rebuild_game_ui(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     runtime: Res<GameRuntime>,
+    layout: Res<UiLayout>,
     mut dirty: ResMut<UiDirty>,
     roots: Query<Entity, With<GameRoot>>,
 ) {
-    if !dirty.0 {
+    if !dirty.0 && !layout.is_changed() {
         return;
     }
     dirty.0 = false;
     for entity in &roots {
         commands.entity(entity).despawn();
     }
-    spawn_table(&mut commands, &asset_server, &runtime);
+    spawn_table(&mut commands, &asset_server, &runtime, &layout);
 }
 
-fn spawn_table(commands: &mut Commands, asset_server: &AssetServer, runtime: &GameRuntime) {
+fn spawn_table(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    runtime: &GameRuntime,
+    layout: &UiLayout,
+) {
     commands
         .spawn((
             GameRoot,
@@ -355,86 +418,152 @@ fn spawn_table(commands: &mut Commands, asset_server: &AssetServer, runtime: &Ga
                 height: Val::Percent(100.0),
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Stretch,
+                overflow: Overflow::clip(),
                 ..default()
             },
             BackgroundColor(FELT),
         ))
         .with_children(|root| {
-            spawn_header(root, runtime);
-            spawn_opponent_hand(root, asset_server, runtime);
+            spawn_header(root, runtime, layout);
+            spawn_opponent_hand(root, asset_server, runtime, layout);
             root.spawn((
                 Node {
-                    height: Val::Px(40.0),
+                    height: Val::Px(layout.message_height()),
                     justify_content: JustifyContent::Center,
                     align_items: AlignItems::Center,
-                    padding: UiRect::horizontal(Val::Px(14.0)),
+                    padding: UiRect::axes(
+                        Val::Px(layout.px(14.0).max(8.0)),
+                        Val::Px(layout.px(4.0)),
+                    ),
+                    overflow: Overflow::clip(),
                     ..default()
                 },
                 BackgroundColor(Color::srgba(0.01, 0.04, 0.025, 0.48)),
             ))
             .with_children(|message| {
                 message.spawn((
-                    theme::text(&runtime.mensaje, 18.0, CREAM),
+                    theme::text(&runtime.mensaje, layout.font(18.0), CREAM),
                     TextLayout::justify(Justify::Center),
+                    Node {
+                        max_width: Val::Percent(100.0),
+                        ..default()
+                    },
                 ));
             });
-            spawn_played_cards(root, asset_server, runtime);
-            spawn_human_hand(root, asset_server, runtime);
-            spawn_actions(root, runtime);
+            spawn_played_cards(root, asset_server, runtime, layout);
+            spawn_human_hand(root, asset_server, runtime, layout);
+            spawn_actions(root, runtime, layout);
         });
 }
 
-fn spawn_header(root: &mut ChildSpawnerCommands, runtime: &GameRuntime) {
+fn spawn_header(root: &mut ChildSpawnerCommands, runtime: &GameRuntime, layout: &UiLayout) {
     let partida = &runtime.partida;
     let viewer = runtime.viewer.indice();
     let rival = runtime.viewer.otro().indice();
     root.spawn((
         Node {
-            height: Val::Px(82.0),
-            padding: UiRect::axes(Val::Px(24.0), Val::Px(10.0)),
+            height: Val::Px(layout.header_height()),
+            flex_direction: if layout.is_portrait() {
+                FlexDirection::Column
+            } else {
+                FlexDirection::Row
+            },
+            padding: UiRect::axes(
+                Val::Px(layout.px(24.0).max(8.0)),
+                Val::Px(layout.px(10.0).max(4.0)),
+            ),
             align_items: AlignItems::Center,
             justify_content: JustifyContent::SpaceBetween,
+            row_gap: Val::Px(layout.px(3.0)),
             ..default()
         },
         BackgroundColor(FELT_DARK),
     ))
     .with_children(|header| {
-        header.spawn(theme::text(
-            format!(
-                "VOS  {:02}  —  {:02}  {}",
-                partida.puntos[viewer],
-                partida.puntos[rival],
-                if runtime.online { "RIVAL" } else { "IA" }
+        let compact_name_length = if layout.is_short_landscape() { 6 } else { 7 };
+        let name_length = if matches!(layout.class, LayoutClass::WideLandscape) {
+            12
+        } else {
+            compact_name_length
+        };
+        header.spawn((
+            theme::text(
+                format!(
+                    "{}  {:02}  —  {:02}  {}",
+                    header_name(runtime.player_name(runtime.viewer), name_length),
+                    partida.puntos[viewer],
+                    partida.puntos[rival],
+                    header_name(runtime.player_name(runtime.viewer.otro()), name_length)
+                ),
+                layout.font(if layout.is_portrait() { 24.0 } else { 30.0 }),
+                GOLD,
             ),
-            30.0,
-            GOLD,
-        ));
-        header.spawn(theme::text(
-            format!(
-                "Ronda {} · Mano: {} · A {}",
-                partida.numero_ronda,
-                if partida.mano == runtime.viewer {
-                    "Vos"
-                } else if runtime.online {
-                    "Rival"
+            TextLayout::justify(Justify::Center),
+            Node {
+                max_width: if layout.is_portrait() {
+                    Val::Percent(100.0)
                 } else {
-                    "IA"
+                    Val::Auto
                 },
-                partida.objetivo.puntos()
-            ),
-            16.0,
-            CREAM,
+                ..default()
+            },
         ));
-        header.spawn(theme::text(
-            format!(
-                "Pozo: {} · {} · {}",
-                puntos_en_pozo(partida),
-                partida.ronda.nivel_truco.nombre(),
-                partida.reglas.modo.nombre()
-            ),
-            17.0,
-            Color::srgb(0.67, 0.87, 0.76),
-        ));
+
+        if layout.is_short_landscape() {
+            header.spawn(theme::text(
+                format!(
+                    "R{} · Mano: {} · Pozo {}",
+                    partida.numero_ronda,
+                    header_name(runtime.player_name(partida.mano), 7),
+                    puntos_en_pozo(partida),
+                ),
+                layout.font(16.0),
+                CREAM,
+            ));
+        } else {
+            header.spawn((
+                theme::text(
+                    format!(
+                        "Ronda {} · Mano: {} · A {}",
+                        partida.numero_ronda,
+                        runtime.player_name(partida.mano),
+                        partida.objetivo.puntos()
+                    ),
+                    layout.font(16.0),
+                    CREAM,
+                ),
+                TextLayout::justify(Justify::Center),
+                Node {
+                    max_width: if layout.is_portrait() {
+                        Val::Percent(100.0)
+                    } else {
+                        Val::Auto
+                    },
+                    ..default()
+                },
+            ));
+            header.spawn((
+                theme::text(
+                    format!(
+                        "Pozo: {} · {} · {}",
+                        puntos_en_pozo(partida),
+                        partida.ronda.nivel_truco.nombre(),
+                        partida.reglas.modo.nombre()
+                    ),
+                    layout.font(17.0),
+                    Color::srgb(0.67, 0.87, 0.76),
+                ),
+                TextLayout::justify(Justify::Center),
+                Node {
+                    max_width: if layout.is_portrait() {
+                        Val::Percent(100.0)
+                    } else {
+                        Val::Auto
+                    },
+                    ..default()
+                },
+            ));
+        }
     });
 }
 
@@ -442,13 +571,14 @@ fn spawn_opponent_hand(
     root: &mut ChildSpawnerCommands,
     asset_server: &AssetServer,
     runtime: &GameRuntime,
+    layout: &UiLayout,
 ) {
     root.spawn((
         Node {
-            height: Val::Px(112.0),
+            height: Val::Px(layout.px(112.0).max(58.0)),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            column_gap: Val::Px(8.0),
+            column_gap: Val::Px(layout.px(8.0).max(4.0)),
             ..default()
         },
         BackgroundColor(Color::NONE),
@@ -462,11 +592,23 @@ fn spawn_opponent_hand(
             .is_some_and(|reclamo| reclamo.acusado == opponent);
         if mostrar {
             for carta in &runtime.partida.ronda.manos_iniciales[opponent.indice()] {
-                spawn_card_image(hand, asset_server, CardFace::Visible(*carta), 56.0, 87.0);
+                spawn_card_image(
+                    hand,
+                    asset_server,
+                    CardFace::Visible(*carta),
+                    layout.px(56.0).max(32.0),
+                    layout.px(87.0).max(50.0),
+                );
             }
         } else {
             for _ in 0..runtime.cantidad_cartas_rival() {
-                spawn_card_image(hand, asset_server, CardFace::Dorso, 56.0, 87.0);
+                spawn_card_image(
+                    hand,
+                    asset_server,
+                    CardFace::Dorso,
+                    layout.px(56.0).max(32.0),
+                    layout.px(87.0).max(50.0),
+                );
             }
         }
     });
@@ -476,14 +618,15 @@ fn spawn_played_cards(
     root: &mut ChildSpawnerCommands,
     asset_server: &AssetServer,
     runtime: &GameRuntime,
+    layout: &UiLayout,
 ) {
     root.spawn((
         Node {
             flex_grow: 1.0,
-            min_height: Val::Px(210.0),
+            min_height: Val::Px(layout.table_min_height()),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            column_gap: Val::Px(22.0),
+            column_gap: Val::Px(layout.px(22.0).max(7.0)),
             ..default()
         },
         BackgroundColor(Color::srgba(0.02, 0.16, 0.10, 0.40)),
@@ -497,6 +640,7 @@ fn spawn_played_cards(
                 asset_server,
                 Some(baza.cartas[opponent]),
                 Some(baza.cartas[viewer]),
+                layout,
             );
         }
         if let Some(pendiente) = runtime.partida.ronda.carta_pendiente {
@@ -505,11 +649,15 @@ fn spawn_played_cards(
             } else {
                 (None, Some(pendiente.carta))
             };
-            spawn_trick_column(table, asset_server, rival, propia);
+            spawn_trick_column(table, asset_server, rival, propia, layout);
         }
         if runtime.partida.ronda.bazas.is_empty() && runtime.partida.ronda.carta_pendiente.is_none()
         {
-            table.spawn(theme::text("MESA", 20.0, Color::srgba(1.0, 1.0, 1.0, 0.25)));
+            table.spawn(theme::text(
+                "MESA",
+                layout.font(20.0),
+                Color::srgba(1.0, 1.0, 1.0, 0.25),
+            ));
         }
     });
 }
@@ -519,20 +667,26 @@ fn spawn_trick_column(
     asset_server: &AssetServer,
     ia: Option<crate::model::Carta>,
     humano: Option<crate::model::Carta>,
+    layout: &UiLayout,
 ) {
     parent
         .spawn((
             Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(8.0),
+                flex_direction: if layout.is_short_landscape() {
+                    FlexDirection::Row
+                } else {
+                    FlexDirection::Column
+                },
+                row_gap: Val::Px(layout.px(8.0).max(4.0)),
+                column_gap: Val::Px(layout.px(8.0).max(4.0)),
                 align_items: AlignItems::Center,
                 ..default()
             },
             BackgroundColor(Color::NONE),
         ))
         .with_children(|column| {
-            spawn_card_slot(column, asset_server, ia);
-            spawn_card_slot(column, asset_server, humano);
+            spawn_card_slot(column, asset_server, ia, layout);
+            spawn_card_slot(column, asset_server, humano, layout);
         });
 }
 
@@ -540,16 +694,19 @@ fn spawn_card_slot(
     parent: &mut ChildSpawnerCommands,
     asset_server: &AssetServer,
     card: Option<crate::model::Carta>,
+    layout: &UiLayout,
 ) {
+    let width = layout.px(62.0).max(32.0);
+    let height = layout.px(96.0).max(50.0);
     if let Some(card) = card {
-        spawn_card_image(parent, asset_server, CardFace::Visible(card), 62.0, 96.0);
+        spawn_card_image(parent, asset_server, CardFace::Visible(card), width, height);
     } else {
         parent.spawn((
             Node {
-                width: Val::Px(62.0),
-                height: Val::Px(96.0),
+                width: Val::Px(width),
+                height: Val::Px(height),
                 border: UiRect::all(Val::Px(1.0)),
-                border_radius: BorderRadius::all(Val::Px(5.0)),
+                border_radius: BorderRadius::all(Val::Px(layout.px(5.0).max(3.0))),
                 ..default()
             },
             BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.12)),
@@ -562,16 +719,20 @@ fn spawn_human_hand(
     root: &mut ChildSpawnerCommands,
     asset_server: &AssetServer,
     runtime: &GameRuntime,
+    layout: &UiLayout,
 ) {
     let acciones_legales = runtime.acciones_legales();
     let viewer = runtime.viewer;
+    let card_width = layout.px(CARD_WIDTH).max(42.0);
+    let card_height = layout.px(CARD_HEIGHT).max(65.0);
+    let card_padding = layout.px(4.0).max(2.0);
 
     root.spawn((
         Node {
-            height: Val::Px(148.0),
+            height: Val::Px(layout.px(148.0).max(82.0)),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            column_gap: Val::Px(12.0),
+            column_gap: Val::Px(layout.px(12.0).max(5.0)),
             ..default()
         },
         BackgroundColor(Color::srgba(0.01, 0.07, 0.045, 0.30)),
@@ -586,12 +747,12 @@ fn spawn_human_hand(
                     GameAction(Accion::Tirar(*carta)),
                     ButtonPalette::CARD,
                     Node {
-                        width: Val::Px(CARD_WIDTH + 8.0),
-                        height: Val::Px(CARD_HEIGHT + 8.0),
-                        padding: UiRect::all(Val::Px(4.0)),
+                        width: Val::Px(card_width + card_padding * 2.0),
+                        height: Val::Px(card_height + card_padding * 2.0),
+                        padding: UiRect::all(Val::Px(card_padding)),
                         justify_content: JustifyContent::Center,
                         align_items: AlignItems::Center,
-                        border_radius: BorderRadius::all(Val::Px(7.0)),
+                        border_radius: BorderRadius::all(Val::Px(layout.px(7.0).max(4.0))),
                         ..default()
                     },
                     BackgroundColor(ButtonPalette::CARD.idle),
@@ -601,8 +762,8 @@ fn spawn_human_hand(
                         button,
                         asset_server,
                         CardFace::Visible(*carta),
-                        CARD_WIDTH,
-                        CARD_HEIGHT,
+                        card_width,
+                        card_height,
                     );
                 });
             } else {
@@ -610,8 +771,8 @@ fn spawn_human_hand(
                     hand,
                     asset_server,
                     CardFace::Visible(*carta),
-                    CARD_WIDTH,
-                    CARD_HEIGHT,
+                    card_width,
+                    card_height,
                 );
             }
         }
@@ -634,22 +795,30 @@ fn spawn_card_image(
         Node {
             width: Val::Px(width),
             height: Val::Px(height),
-            border_radius: BorderRadius::all(Val::Px(5.0)),
+            border_radius: BorderRadius::all(Val::Px((width / CARD_WIDTH * 5.0).max(3.0))),
             ..default()
         },
     ));
 }
 
-fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime) {
+fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime, layout: &UiLayout) {
+    let short = matches!(layout.class, LayoutClass::CompactLandscape);
     root.spawn((
         Node {
-            min_height: Val::Px(64.0),
-            padding: UiRect::axes(Val::Px(12.0), Val::Px(9.0)),
+            min_height: Val::Px(layout.touch_height(if short { 46.0 } else { 64.0 })),
+            padding: UiRect::axes(
+                Val::Px(layout.px(12.0).max(5.0)),
+                Val::Px(layout.px(if short { 4.0 } else { 9.0 }).max(3.0)),
+            ),
             justify_content: JustifyContent::Center,
             align_items: AlignItems::Center,
-            flex_wrap: FlexWrap::Wrap,
-            column_gap: Val::Px(9.0),
-            row_gap: Val::Px(7.0),
+            flex_wrap: if short {
+                FlexWrap::NoWrap
+            } else {
+                FlexWrap::Wrap
+            },
+            column_gap: Val::Px(layout.px(9.0).max(4.0)),
+            row_gap: Val::Px(layout.px(7.0).max(4.0)),
             ..default()
         },
         BackgroundColor(FELT_DARK),
@@ -657,23 +826,20 @@ fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime) {
     .with_children(|bar| {
         if let Some(ganador) = runtime.partida.ganador {
             bar.spawn(theme::text(
-                format!(
-                    "¡{} gana la partida!",
-                    if ganador == runtime.viewer {
-                        "Vos"
-                    } else if runtime.online {
-                        "Rival"
-                    } else {
-                        "IA"
-                    }
-                ),
-                24.0,
+                format!("¡{} gana la partida!", runtime.player_name(ganador)),
+                layout.font(24.0),
                 GOLD,
             ));
             if !runtime.online {
-                theme::spawn_button(bar, NavAction::Reiniciar, "Revancha", ButtonPalette::ACCEPT);
+                theme::spawn_button(
+                    bar,
+                    NavAction::Reiniciar,
+                    "Revancha",
+                    ButtonPalette::ACCEPT,
+                    layout,
+                );
             }
-            theme::spawn_button(bar, NavAction::Menu, "Menú", ButtonPalette::NEUTRAL);
+            theme::spawn_button(bar, NavAction::Menu, "Menú", ButtonPalette::NEUTRAL, layout);
             return;
         }
 
@@ -692,6 +858,7 @@ fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime) {
                             accion,
                             etiqueta_accion(ronda, accion),
                             paleta_accion(accion),
+                            layout,
                         );
                     }
                     return;
@@ -710,7 +877,7 @@ fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime) {
                     }
                 }
             };
-            bar.spawn(theme::text(label, 17.0, CREAM));
+            bar.spawn(theme::text(label, layout.font(17.0), CREAM));
             return;
         }
 
@@ -722,7 +889,7 @@ fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime) {
                 } else {
                     "Turno de la IA…"
                 },
-                17.0,
+                layout.font(17.0),
                 CREAM,
             ));
             return;
@@ -737,6 +904,7 @@ fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime) {
                 accion,
                 etiqueta_accion(ronda, accion),
                 paleta_accion(accion),
+                layout,
             );
         }
     });
@@ -777,8 +945,18 @@ fn action_button(
     action: Accion,
     label: &str,
     palette: ButtonPalette,
+    layout: &UiLayout,
 ) {
-    theme::spawn_button(parent, GameAction(action), label, palette);
+    theme::spawn_button(parent, GameAction(action), label, palette, layout);
+}
+
+fn header_name(name: &str, max_chars: usize) -> String {
+    let mut chars = name.chars();
+    let mut shortened: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        shortened.push('…');
+    }
+    shortened.to_uppercase()
 }
 
 fn espera_a_la_ia(partida: &Partida) -> bool {
@@ -883,4 +1061,31 @@ fn describir_premios(partida: &Partida, premios: &[Premio]) -> Option<String> {
             "puntos"
         }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{header_name, peer_presence_message};
+
+    #[test]
+    fn peer_presence_messages_explain_pause_and_resume() {
+        assert_eq!(
+            peer_presence_message("Bob", false),
+            "Bob se desconectó o se retiró. La partida queda pausada."
+        );
+        assert_eq!(
+            peer_presence_message("Bob", true),
+            "Bob volvió a conectarse. La partida puede continuar."
+        );
+    }
+
+    #[test]
+    fn header_names_are_uppercase_and_bounded() {
+        assert_eq!(header_name("Alícia", 12), "ALÍCIA");
+        assert_eq!(
+            header_name("Jugador número diecisiete", 12),
+            "JUGADOR NÚME…"
+        );
+        assert_eq!(header_name("Francisco", 7), "FRANCIS…");
+    }
 }

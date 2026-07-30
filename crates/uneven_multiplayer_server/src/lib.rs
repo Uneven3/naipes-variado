@@ -4,8 +4,8 @@ use rand::Rng;
 use serde::{Serialize, de::DeserializeOwned};
 use tracing::{debug, info, trace, warn};
 use uneven_multiplayer_protocol::{
-    ClientMessage, ConnectionId, GameDescriptor, PlayerId, Revision, SeatId, ServerMessage,
-    log_target,
+    ClientMessage, ConnectionId, GameDescriptor, PlayerId, PlayerInfo, Revision, SeatId,
+    ServerMessage, log_target,
 };
 
 pub trait AuthoritativeGame: Send + Sync + 'static {
@@ -13,7 +13,7 @@ pub trait AuthoritativeGame: Send + Sync + 'static {
     type View: Clone + Serialize + DeserializeOwned + Send + Sync + 'static;
 
     fn descriptor() -> GameDescriptor;
-    fn create(roster: &[PlayerId]) -> Self;
+    fn create(roster: &[PlayerInfo]) -> Self;
     fn apply(&mut self, player: PlayerId, command: Self::Command) -> Result<(), GameRejection>;
     fn view_for(&self, player: PlayerId) -> Self::View;
 }
@@ -199,6 +199,7 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
                 "player session resumed"
             );
             let mut deliveries = vec![self.welcome(connection, index)];
+            deliveries.extend(self.broadcast_roster());
             if let Some(game) = &self.game {
                 deliveries.push(Delivery {
                     recipient: connection,
@@ -249,6 +250,7 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
         );
 
         let mut deliveries = vec![self.welcome(connection, index)];
+        deliveries.extend(self.broadcast_roster());
         if self.players.len() < usize::from(self.descriptor.min_players) {
             info!(
                 target: log_target::SESSION,
@@ -263,7 +265,7 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
             return deliveries;
         }
 
-        let roster: Vec<_> = self.players.iter().map(|slot| slot.id).collect();
+        let roster = self.roster();
         self.game = Some(G::create(&roster));
         self.revision = Revision(1);
         info!(
@@ -431,6 +433,23 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
             .collect()
     }
 
+    fn broadcast_roster(&self) -> Vec<Delivery<G::View>> {
+        self.broadcast(ServerMessage::Roster {
+            players: self.roster(),
+        })
+    }
+
+    fn roster(&self) -> Vec<PlayerInfo> {
+        self.players
+            .iter()
+            .map(|slot| PlayerInfo {
+                player_id: slot.id,
+                seat_id: slot.seat,
+                display_name: slot.display_name.clone(),
+            })
+            .collect()
+    }
+
     fn reject(
         &self,
         recipient: ConnectionId,
@@ -524,7 +543,7 @@ mod tests {
             GameDescriptor::new("counter", 2, 4)
         }
 
-        fn create(_roster: &[PlayerId]) -> Self {
+        fn create(_roster: &[PlayerInfo]) -> Self {
             Self { value: 0 }
         }
 
@@ -569,6 +588,31 @@ mod tests {
             .count();
         assert_eq!(snapshots, 2);
         assert_eq!(server.revision(), Revision(1));
+        assert!(second.iter().any(|delivery| matches!(
+            &delivery.message,
+            ServerMessage::Roster { players }
+                if players.iter().map(|player| player.display_name.as_str()).collect::<Vec<_>>()
+                    == ["one", "two"]
+        )));
+    }
+
+    #[test]
+    fn disconnect_notifies_the_remaining_player() {
+        let mut server = SingleMatchServer::<CounterGame>::new();
+        server.handle(ConnectionId(10), hello("Alice"));
+        server.handle(ConnectionId(11), hello("Bob"));
+
+        let deliveries = server.disconnect(ConnectionId(11));
+
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].recipient, ConnectionId(10));
+        assert!(matches!(
+            deliveries[0].message,
+            ServerMessage::PeerConnection {
+                player_id: PlayerId(1),
+                connected: false
+            }
+        ));
     }
 
     #[test]
