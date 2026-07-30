@@ -9,6 +9,11 @@
 - WebSocket seguro como transporte común.
 - Estado activo en memoria; reiniciar el servidor termina la partida.
 
+El alcance, orden y criterios verificables de los siguientes incrementos
+viven en [`MVP_SLICES.md`](MVP_SLICES.md). Este documento describe la
+arquitectura actual; el roadmap es la fuente de verdad sobre estado y
+prioridad.
+
 ## Capas
 
 ### `uneven_multiplayer_protocol`
@@ -179,10 +184,25 @@ cliente                        servidor
 - Una desconexión pausa los comandos hasta la reconexión.
 - Los mensajes mal formados producen un rechazo y no afectan la partida.
 
+El recorrido WebSocket real se puede comprobar con el servidor y el cliente
+headless de dos conexiones:
+
+```bash
+# Terminal 1
+cargo run -p naipes_server
+
+# Terminal 2
+cargo run -p naipes_server --example two_clients
+```
+
+El smoke test espera roster y snapshots privados en ambos clientes, aplica un
+comando, cierra la segunda conexión y comprueba que la primera recibe el aviso
+de desconexión.
+
 ## Host LAN
 
-La siguiente fase ejecutará el mismo núcleo de servidor dentro del cliente
-host:
+Los slices 4 y 5 del roadmap ejecutarán el mismo núcleo de servidor dentro del
+cliente host:
 
 ```text
 cliente host -> loopback -> servidor embebido

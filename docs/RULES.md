@@ -6,11 +6,13 @@ declarar una única versión universal del Truco Argentino.
 
 ## Configuración de partida
 
-- Dos jugadores: persona contra IA.
+- Dos jugadores: persona contra IA en local o dos personas en multiplayer.
 - Mazo español de 40 cartas.
 - Objetivo seleccionable de 15 o 30 puntos.
 - La mano alterna después de cada ronda.
 - Se elige modo estricto o con mentira antes de comenzar.
+- El primer slice multiplayer usa partidas a 15 en modo estricto; ampliar su
+  configuración está planificado después del MVP remoto.
 
 ## Bazas y Truco
 
@@ -115,7 +117,7 @@ La simulación incluye pruebas para:
 Comandos de verificación:
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo test -p naipes-bevy --lib
+cargo clippy -p naipes-bevy --lib -- -D warnings
 cargo check --release
 ```

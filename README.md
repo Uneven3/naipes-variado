@@ -68,12 +68,19 @@ UNEVEN_MP_LOG=wire cargo run -p naipes-bevy
 Perfiles, categorías, campos y configuración para WASM están documentados en
 [Multiplayer](docs/MULTIPLAYER.md#debug-y-logs).
 
+El estado del MVP y los próximos incrementos —reconexión, despliegue público,
+host LAN, descubrimiento local y validación con cuatro jugadores— están en
+[Roadmap de MVP multiplayer](docs/MVP_SLICES.md).
+
 ## Verificación
 
 ```bash
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo check --release
+cargo test -p naipes-bevy -p uneven_multiplayer_protocol \
+  -p uneven_multiplayer_server -p uneven_multiplayer_bevy -p naipes_server
+cargo clippy -p naipes-bevy -p uneven_multiplayer_protocol \
+  -p uneven_multiplayer_server -p uneven_multiplayer_bevy -p naipes_server \
+  --all-targets -- -D warnings
+cargo check -p naipes-bevy --target wasm32-unknown-unknown
 ```
 
 Documentación:
@@ -81,3 +88,4 @@ Documentación:
 - [Reglas implementadas y decisiones pendientes](docs/RULES.md)
 - [Arquitectura](docs/ARCHITECTURE.md)
 - [Multiplayer](docs/MULTIPLAYER.md)
+- [Slices verticales del MVP](docs/MVP_SLICES.md)

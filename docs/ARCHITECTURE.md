@@ -80,7 +80,8 @@ atrasadas se rechazan.
 `TrucoGame::view` clona el estado y elimina la mano y las cartas iniciales del
 rival antes de serializar. Sólo conserva una mano rival cuando una regla
 resuelta exige mostrarla. El diseño completo y las fases del host LAN están
-en [`MULTIPLAYER.md`](MULTIPLAYER.md).
+en [`MULTIPLAYER.md`](MULTIPLAYER.md); el orden de implementación y sus
+criterios de aceptación están en [`MVP_SLICES.md`](MVP_SLICES.md).
 
 El roster multiplayer asigna los nombres sanitizados del handshake a los dos
 asientos lógicos del modelo. La UI usa esos nombres para marcador, mano,
