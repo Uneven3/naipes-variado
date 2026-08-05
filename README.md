@@ -86,11 +86,13 @@ NAIPES_PLAYER_NAME=Alice cargo run -p naipes-bevy
 NAIPES_PLAYER_NAME=Bob cargo run -p naipes-bevy
 ```
 
-El cliente nativo usa por defecto `wss://127.0.0.1:25570` y la valida sólo en
-hosts loopback; contra un servidor remoto valida los certificados. En
-navegador, la URL se toma de `?server=wss://…`, del mismo origen, o del
-fallback de desarrollo. El despliegue (certificados, Caddy, systemd, Docker y
-WASM) está en [Despliegue](docs/DEPLOY.md).
+El cliente nativo usa por defecto `wss://127.0.0.1:25570`. Omite la validación
+del certificado sólo contra hosts loopback, que sirven la identidad
+autofirmada de desarrollo; contra cualquier servidor remoto valida la cadena.
+En navegador, la URL se toma de `?server=wss://…`, del mismo origen, o del
+fallback de desarrollo, y `?name=` elige el nombre de jugador. El despliegue
+(certificados, Caddy, systemd, Docker y WASM) está en
+[Despliegue](docs/DEPLOY.md).
 
 Los logs multiplayer arrancan en perfil `normal` y se filtran por contexto:
 
@@ -99,12 +101,13 @@ UNEVEN_MP_LOG=session,command cargo run -p naipes_server
 UNEVEN_MP_LOG=wire cargo run -p naipes-bevy
 ```
 
-El servidor cierra conexiones que dejan de enviar mensajes y reserva el asiento
-de quien se cae para que pueda reconectarse y continuar. La ventana de
-reanudación y el timeout de mensajes se configuran por entorno:
+El servidor cierra las conexiones que dejan de enviar mensajes, descarta las
+que nunca completan el handshake y reserva el asiento de quien se cae para que
+pueda reconectarse y continuar. Los tres timeouts se configuran por entorno:
 
 ```bash
-NAIPES_RESUME_TIMEOUT_SECS=60 NAIPES_MESSAGE_TIMEOUT_SECS=20 cargo run -p naipes_server
+NAIPES_RESUME_TIMEOUT_SECS=60 NAIPES_MESSAGE_TIMEOUT_SECS=20 \
+    NAIPES_HANDSHAKE_TIMEOUT_SECS=10 cargo run -p naipes_server
 ```
 
 El cliente reintenta solo con backoff acotado, muestra `Reconectando · intento
@@ -150,6 +153,7 @@ Documentación:
 - [Multiplayer](docs/MULTIPLAYER.md)
 - [Despliegue del MVP remoto](docs/DEPLOY.md)
 - [Slices verticales del MVP](docs/MVP_SLICES.md)
+- [Revisión del MVP remoto y plan de mejora](docs/REVISION_Y_PLAN.md)
 
 ## Licencia
 

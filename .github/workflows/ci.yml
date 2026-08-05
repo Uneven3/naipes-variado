@@ -1,0 +1,136 @@
+name: CI
+
+# The repository is a member of the shared Uneven workspace, so a standalone
+# container workspace is created from docs/Cargo.standalone.toml before
+# building, exactly as documented in the README.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  PACKAGES: >-
+    -p naipes-bevy
+    -p uneven_multiplayer_protocol
+    -p uneven_multiplayer_server
+    -p uneven_multiplayer_bevy
+    -p naipes_server
+
+jobs:
+  check:
+    name: Tests, Clippy and WASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workspace/naipes-bevy
+
+      - name: Create the standalone workspace
+        working-directory: workspace
+        run: cp naipes-bevy/docs/Cargo.standalone.toml Cargo.toml
+
+      - name: Install the toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workspace
+
+      - name: Install Bevy's Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+
+      - name: Tests
+        working-directory: workspace/naipes-bevy
+        run: cargo test ${{ env.PACKAGES }}
+
+      - name: Clippy
+        working-directory: workspace/naipes-bevy
+        run: cargo clippy ${{ env.PACKAGES }} --all-targets -- -D warnings
+
+      - name: WASM build
+        working-directory: workspace/naipes-bevy
+        run: cargo check -p naipes-bevy --target wasm32-unknown-unknown
+
+  smoke:
+    name: Multiplayer smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: workspace/naipes-bevy
+
+      - name: Create the standalone workspace
+        working-directory: workspace
+        run: cp naipes-bevy/docs/Cargo.standalone.toml Cargo.toml
+
+      - name: Install the toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: workspace
+
+      - name: Install Bevy's Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+
+      - name: Build the server and its examples
+        working-directory: workspace/naipes-bevy
+        run: cargo build -p naipes_server --examples --bins
+
+      # Each example needs its own server: the process hosts a single match and
+      # refuses new players once it started. `two_clients` is run several times
+      # because its failure mode was a race in seat assignment.
+      - name: Run the smoke tests
+        working-directory: workspace/naipes-bevy
+        run: |
+          set -euo pipefail
+          run_example() {
+            local example="$1"
+            NAIPES_RESUME_TIMEOUT_SECS=3 NAIPES_MESSAGE_TIMEOUT_SECS=60 \
+              cargo run -p naipes_server > "server-$example.log" 2>&1 &
+            local server=$!
+            sleep 5
+            if ! timeout 300 cargo run -p naipes_server --example "$example"; then
+              echo "::error::$example failed"
+              cat "server-$example.log"
+              kill -TERM $server 2>/dev/null || true
+              return 1
+            fi
+            kill -TERM $server 2>/dev/null || true
+            wait $server 2>/dev/null || true
+            sleep 1
+          }
+          for attempt in 1 2 3; do
+            run_example two_clients
+          done
+          run_example reconnect
+          run_example full_match
+
+      - name: Check the health endpoints
+        working-directory: workspace/naipes-bevy
+        run: |
+          set -euo pipefail
+          cargo run -p naipes_server > server-health.log 2>&1 &
+          server=$!
+          sleep 5
+          curl -fsS --max-time 5 http://127.0.0.1:25571/healthz
+          curl -fsS --max-time 5 http://127.0.0.1:25571/readyz
+          # Idle sockets must not stop the endpoint from answering.
+          python3 -c "import socket, time; idle = [socket.create_connection(('127.0.0.1', 25571)) for _ in range(8)]; time.sleep(10)" &
+          idle=$!
+          sleep 2
+          curl -fsS --max-time 5 http://127.0.0.1:25571/healthz
+          kill $idle 2>/dev/null || true
+          kill -TERM $server 2>/dev/null || true
+          wait $server 2>/dev/null || true

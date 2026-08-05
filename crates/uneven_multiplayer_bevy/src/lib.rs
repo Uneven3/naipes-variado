@@ -13,6 +13,104 @@ use uneven_multiplayer_protocol::{
     log_target,
 };
 
+/// Reading configuration from the page URL when the client runs in a browser.
+///
+/// A shared link normally arrives percent-encoded (`?server=wss%3A%2F%2Fhost`),
+/// so every reader has to decode; doing it in one place keeps the server URL,
+/// the player name and the log profile consistent.
+pub mod web {
+    /// Decodes `%XX` escapes and `+` as space, leaving anything malformed
+    /// untouched rather than dropping it.
+    pub fn percent_decode(value: &str) -> String {
+        let bytes = value.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'+' => {
+                    decoded.push(b' ');
+                    index += 1;
+                }
+                b'%' if index + 2 < bytes.len() => {
+                    let high = (bytes[index + 1] as char).to_digit(16);
+                    let low = (bytes[index + 2] as char).to_digit(16);
+                    match (high, low) {
+                        (Some(high), Some(low)) => {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "both digits are hexadecimal, so the value fits in a byte"
+                            )]
+                            decoded.push((high * 16 + low) as u8);
+                            index += 3;
+                        }
+                        _ => {
+                            decoded.push(bytes[index]);
+                            index += 1;
+                        }
+                    }
+                }
+                byte => {
+                    decoded.push(byte);
+                    index += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&decoded).into_owned()
+    }
+
+    /// Reads and decodes one query parameter of the current page.
+    #[cfg(target_family = "wasm")]
+    pub fn query_parameter(key: &str) -> Option<String> {
+        let query = web_sys::window()?.location().search().ok()?;
+        parameter_from_query(&query, key)
+    }
+
+    /// Reads one decoded parameter out of a query string, with or without its
+    /// leading `?`. Split out from [`query_parameter`] so it is testable on
+    /// every platform, not only in a browser.
+    pub fn parameter_from_query(query: &str, key: &str) -> Option<String> {
+        query
+            .trim_start_matches('?')
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find_map(|(name, value)| (name == key).then(|| percent_decode(value)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn percent_encoded_urls_and_lists_survive_decoding() {
+            assert_eq!(
+                percent_decode("wss%3A%2F%2Ftruco.example%3A25570"),
+                "wss://truco.example:25570"
+            );
+            assert_eq!(percent_decode("client%2Csession"), "client,session");
+            assert_eq!(percent_decode("command%3Dtrace"), "command=trace");
+            assert_eq!(percent_decode("Ana+Mar%C3%ADa"), "Ana María");
+            assert_eq!(percent_decode("wss://plain.example"), "wss://plain.example");
+        }
+
+        #[test]
+        fn malformed_escapes_are_kept_verbatim() {
+            assert_eq!(percent_decode("100%"), "100%");
+            assert_eq!(percent_decode("%zz"), "%zz");
+        }
+
+        #[test]
+        fn a_parameter_is_found_regardless_of_its_position() {
+            let query = "?mp_log=wire&server=wss%3A%2F%2Fhost&name=Bob";
+            assert_eq!(
+                parameter_from_query(query, "server").as_deref(),
+                Some("wss://host")
+            );
+            assert_eq!(parameter_from_query(query, "name").as_deref(), Some("Bob"));
+            assert_eq!(parameter_from_query(query, "missing"), None);
+        }
+    }
+}
+
 pub mod logging {
     use bevy::log::{DEFAULT_FILTER, Level, LogPlugin};
     use uneven_multiplayer_protocol::log_target;
@@ -120,20 +218,7 @@ pub mod logging {
 
     #[cfg(target_family = "wasm")]
     fn platform_log_spec() -> Option<String> {
-        let query = web_sys::window()?.location().search().ok()?;
-        query
-            .trim_start_matches('?')
-            .split('&')
-            .filter_map(|pair| pair.split_once('='))
-            .find_map(|(key, value)| {
-                (key == WEB_LOG_PARAMETER).then(|| {
-                    value
-                        .replace("%2C", ",")
-                        .replace("%2c", ",")
-                        .replace("%3D", "=")
-                        .replace("%3d", "=")
-                })
-            })
+        crate::web::query_parameter(WEB_LOG_PARAMETER)
     }
 
     #[cfg(test)]
@@ -179,6 +264,15 @@ pub struct PeerConnectionChange {
     pub connected: bool,
 }
 
+/// A rejection that answered one command, not the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRejection {
+    pub command_id: u64,
+    pub code: String,
+    pub message: String,
+    pub current_revision: Revision,
+}
+
 #[derive(Resource)]
 pub struct MultiplayerClient<V: Send + Sync + 'static> {
     pub status: ConnectionStatus,
@@ -191,6 +285,12 @@ pub struct MultiplayerClient<V: Send + Sync + 'static> {
     pub players: Vec<PlayerInfo>,
     pub last_peer_change: Option<PeerConnectionChange>,
     pub peer_change_id: u64,
+    /// Last rejection that answered a command instead of the session. The
+    /// server does not send a snapshot with it, so the game layer has to
+    /// notice the counter change to leave whatever "waiting" state it entered
+    /// when the command was sent.
+    pub last_command_rejection: Option<CommandRejection>,
+    pub command_rejection_id: u64,
     settings: Option<ClientSettings>,
     next_command_id: u64,
     outbox: Vec<Vec<u8>>,
@@ -225,6 +325,8 @@ impl<V: Send + Sync + 'static> Default for MultiplayerClient<V> {
             players: Vec::new(),
             last_peer_change: None,
             peer_change_id: 0,
+            last_command_rejection: None,
+            command_rejection_id: 0,
             settings: None,
             next_command_id: 1,
             outbox: Vec::new(),
@@ -267,6 +369,8 @@ impl<V: Send + Sync + 'static> MultiplayerClient<V> {
         self.revision = Revision::default();
         self.players = Vec::new();
         self.peer_change_id = 0;
+        self.last_command_rejection = None;
+        self.command_rejection_id = 0;
         self.next_command_id = 1;
         self.reconnect_attempt = 0;
         self.reconnect_wait = None;
@@ -793,14 +897,27 @@ fn apply_server_message<V: Send + Sync + 'static>(
                 reason = %message,
                 "server rejected request"
             );
-            if command_id.is_none() {
-                client.status = ConnectionStatus::Rejected;
-                client.reconnect_wait = None;
-                info!(
-                    target: log_target::SESSION,
-                    rejection_code = %code,
-                    "session rejected; automatic reconnect stopped"
-                );
+            match command_id {
+                None => {
+                    client.status = ConnectionStatus::Rejected;
+                    client.reconnect_wait = None;
+                    info!(
+                        target: log_target::SESSION,
+                        rejection_code = %code,
+                        "session rejected; automatic reconnect stopped"
+                    );
+                }
+                Some(command_id) => {
+                    // No snapshot follows a command rejection, so publish it as
+                    // an event the game layer can react to.
+                    client.command_rejection_id = client.command_rejection_id.saturating_add(1);
+                    client.last_command_rejection = Some(CommandRejection {
+                        command_id,
+                        code,
+                        message: message.clone(),
+                        current_revision,
+                    });
+                }
             }
             client.last_error = Some(message);
         }
@@ -966,6 +1083,37 @@ mod client_tests {
             Some("The resume window elapsed")
         );
         assert!(client.reconnect_wait.is_none());
+    }
+
+    #[test]
+    fn command_rejection_is_published_without_dropping_the_session() {
+        let mut client = MultiplayerClient::<()> {
+            status: ConnectionStatus::Connected,
+            ..Default::default()
+        };
+
+        apply_server_message(
+            &mut client,
+            ServerMessage::Rejected {
+                command_id: Some(4),
+                code: "stale_revision".to_owned(),
+                message: "Expected revision 7, server is at 8".to_owned(),
+                current_revision: Revision(8),
+            },
+            Duration::ZERO,
+        );
+
+        assert_eq!(client.status, ConnectionStatus::Connected);
+        assert_eq!(client.command_rejection_id, 1);
+        assert_eq!(
+            client.last_command_rejection,
+            Some(CommandRejection {
+                command_id: 4,
+                code: "stale_revision".to_owned(),
+                message: "Expected revision 7, server is at 8".to_owned(),
+                current_revision: Revision(8),
+            })
+        );
     }
 
     #[test]

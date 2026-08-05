@@ -113,8 +113,16 @@ revisión, de modo que nunca reanuda una sesión vieja.
 
 El servidor también cierra las conexiones que dejan de enviar mensajes durante
 `message_timeout` (20 segundos por defecto; los pings lo evitan) y libera sus
-transportes. Ambos timeouts son configurables con `NAIPES_MESSAGE_TIMEOUT_SECS`
+transportes. Una conexión que abre el transporte y nunca envía su `Hello` tiene
+un presupuesto propio y mucho más corto, `handshake_timeout` (10 segundos): sin
+él, un socket mudo retendría recursos indefinidamente. Los tres timeouts son
+configurables con `NAIPES_MESSAGE_TIMEOUT_SECS`, `NAIPES_HANDSHAKE_TIMEOUT_SECS`
 y `NAIPES_RESUME_TIMEOUT_SECS`.
+
+Un comando rechazado no se responde con un snapshot, así que el cliente publica
+el rechazo como un evento propio (`last_command_rejection` y su contador). La
+mesa lo consume para volver a habilitar las acciones legales: sin eso, quien
+envió el comando quedaría esperando una confirmación que nunca llega.
 
 ### TLS y URL del servidor
 
@@ -244,6 +252,10 @@ cliente                        servidor
   reutilizar uno viejo o vencido produce un rechazo controlado.
 - Un `Ping` de una conexión que el servidor ya descartó no mantiene viva la
   sesión; recibe un rechazo `session_dropped` para que el cliente reconecte.
+- Una conexión que nunca completa el handshake se cierra por
+  `handshake_timeout`, sin ocupar un asiento.
+- Un comando rechazado devuelve el control al jugador en lugar de dejar la mesa
+  esperando una confirmación que no va a llegar.
 - Los mensajes mal formados producen un rechazo y no afectan la partida.
 
 El recorrido WebSocket real se puede comprobar con el servidor y el cliente
@@ -258,8 +270,11 @@ cargo run -p naipes_server --example two_clients
 ```
 
 El smoke test espera roster y snapshots privados en ambos clientes, aplica un
-comando, cierra la segunda conexión y comprueba que la primera recibe el aviso
-de desconexión.
+comando, cierra una conexión y comprueba que la otra recibe el aviso de
+desconexión. Los asientos se asignan por orden de llegada del `Hello`, que es
+una carrera entre dos conexiones simultáneas: el ejemplo identifica a cada
+cliente por el `player_id` que recibió en su `Welcome`, nunca por el orden en
+que se creó localmente.
 
 El escenario de recuperación completa se ejecuta con una ventana de reanudación
 corta:

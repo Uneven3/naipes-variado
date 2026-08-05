@@ -50,6 +50,7 @@ pub struct GameRuntime {
     player_names: [String; 2],
     network_revision: u64,
     network_peer_change_id: u64,
+    network_rejection_id: u64,
     reconnecting: bool,
     reconnect_attempt: u32,
     network_failed: Option<String>,
@@ -75,6 +76,7 @@ impl GameRuntime {
             player_names: ["Vos".to_owned(), "IA".to_owned()],
             network_revision: 0,
             network_peer_change_id: 0,
+            network_rejection_id: 0,
             reconnecting: false,
             reconnect_attempt: 0,
             network_failed: None,
@@ -101,6 +103,7 @@ impl GameRuntime {
             player_names: ["Jugador 1".to_owned(), "Jugador 2".to_owned()],
             network_revision: 0,
             network_peer_change_id: 0,
+            network_rejection_id: 0,
             reconnecting: false,
             reconnect_attempt: 0,
             network_failed: None,
@@ -315,6 +318,8 @@ pub fn sync_multiplayer(
         }
         runtime.mensaje = view.message.clone();
         runtime.network_revision = multiplayer.revision.0;
+        // A snapshot supersedes any rejection received before it.
+        runtime.network_rejection_id = multiplayer.command_rejection_id;
         runtime.has_snapshot = true;
         runtime.flow = if runtime.partida.ganador.is_some() {
             Flow::FinPartida
@@ -325,6 +330,23 @@ pub fn sync_multiplayer(
         };
         dirty.0 = true;
         return;
+    }
+
+    // A rejected command is not answered with a snapshot, so nothing else
+    // would take the board out of the "waiting for the server" state it
+    // entered when the command was sent.
+    if multiplayer.command_rejection_id != runtime.network_rejection_id {
+        runtime.network_rejection_id = multiplayer.command_rejection_id;
+        if let Some(rejection) = &multiplayer.last_command_rejection {
+            runtime.mensaje = format!("El servidor rechazó la jugada: {}", rejection.message);
+            runtime.flow = if runtime.legal_actions.is_empty() {
+                Flow::Red
+            } else {
+                Flow::Humano
+            };
+            dirty.0 = true;
+            return;
+        }
     }
 
     if multiplayer.peer_change_id != runtime.network_peer_change_id {
@@ -365,7 +387,7 @@ pub fn sync_multiplayer(
             dirty.0 = true;
         }
     } else if let Some(error) = &multiplayer.last_error
-        && runtime.mensaje != *error
+        && !runtime.mensaje.contains(error.as_str())
     {
         runtime.mensaje = error.clone();
         dirty.0 = true;
@@ -1135,6 +1157,9 @@ fn describir_premios(partida: &Partida, premios: &[Premio]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use uneven_multiplayer_bevy::CommandRejection;
+    use uneven_multiplayer_protocol::Revision;
+
     use super::*;
 
     #[test]
@@ -1180,6 +1205,75 @@ mod tests {
         assert_eq!(runtime.reconnect_attempt, 0);
         assert!(runtime.mensaje.contains("intento 1"));
         assert!(matches!(runtime.flow, Flow::Red));
+    }
+
+    #[test]
+    fn a_rejected_command_gives_the_board_back_instead_of_freezing_it() {
+        let mut app = App::new();
+        let mut runtime = GameRuntime::new_online();
+        runtime.has_snapshot = true;
+        runtime.legal_actions = vec![Accion::IrseAlMazo];
+        // The player just sent a command, so the board is waiting.
+        runtime.flow = Flow::Red;
+        app.insert_resource(runtime)
+            .insert_resource(MultiplayerClient::<TrucoView>::default())
+            .insert_resource(UiDirty(false))
+            .add_systems(Update, sync_multiplayer);
+        {
+            let mut client = app
+                .world_mut()
+                .resource_mut::<MultiplayerClient<TrucoView>>();
+            client.status = ConnectionStatus::Connected;
+            client.command_rejection_id = 1;
+            client.last_command_rejection = Some(CommandRejection {
+                command_id: 3,
+                code: "stale_revision".to_owned(),
+                message: "Expected revision 4, server is at 5".to_owned(),
+                current_revision: Revision(5),
+            });
+            client.last_error = Some("Expected revision 4, server is at 5".to_owned());
+        }
+
+        app.update();
+
+        let runtime = app.world().resource::<GameRuntime>();
+        assert!(
+            matches!(runtime.flow, Flow::Humano),
+            "the player should be able to act again after a rejection"
+        );
+        assert!(runtime.mensaje.contains("rechazó la jugada"));
+        assert!(!runtime.acciones_legales().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_command_without_legal_actions_keeps_waiting_for_the_rival() {
+        let mut app = App::new();
+        let mut runtime = GameRuntime::new_online();
+        runtime.has_snapshot = true;
+        runtime.flow = Flow::Red;
+        app.insert_resource(runtime)
+            .insert_resource(MultiplayerClient::<TrucoView>::default())
+            .insert_resource(UiDirty(false))
+            .add_systems(Update, sync_multiplayer);
+        {
+            let mut client = app
+                .world_mut()
+                .resource_mut::<MultiplayerClient<TrucoView>>();
+            client.status = ConnectionStatus::Connected;
+            client.command_rejection_id = 1;
+            client.last_command_rejection = Some(CommandRejection {
+                command_id: 1,
+                code: "peer_disconnected".to_owned(),
+                message: "Wait for every player to reconnect".to_owned(),
+                current_revision: Revision(2),
+            });
+        }
+
+        app.update();
+
+        let runtime = app.world().resource::<GameRuntime>();
+        assert!(matches!(runtime.flow, Flow::Red));
+        assert!(runtime.mensaje.contains("rechazó la jugada"));
     }
 
     #[test]

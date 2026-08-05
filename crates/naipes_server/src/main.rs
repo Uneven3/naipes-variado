@@ -2,12 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use aeronet::io::{Session, connection::LocalAddr, server::Server};
 use aeronet_websocket::server::{Identity, ServerConfig, WebSocketServer, WebSocketServerPlugin};
-use bevy::app::TerminalCtrlCHandlerPlugin;
 use bevy::prelude::*;
 use naipes_bevy::{
     model::Accion,
@@ -22,7 +21,12 @@ use uneven_multiplayer_server::{Delivery, MatchPolicy, SingleMatchServer};
 const DEFAULT_PORT: u16 = 25_570;
 const DEFAULT_HEALTH_PORT: u16 = 25_571;
 const DEFAULT_MESSAGE_TIMEOUT_SECS: u64 = 20;
+const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_RESUME_TIMEOUT_SECS: u64 = 60;
+/// Read/write deadline for a single health request.
+const HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Concurrent health requests served before new ones are refused.
+const MAX_HEALTH_REQUESTS_IN_FLIGHT: usize = 32;
 
 #[derive(Component, Debug, Clone, Copy)]
 struct NetworkPeer(ConnectionId);
@@ -40,6 +44,10 @@ impl Default for ServerRuntime {
             message_timeout: Duration::from_secs(env_u64(
                 "NAIPES_MESSAGE_TIMEOUT_SECS",
                 DEFAULT_MESSAGE_TIMEOUT_SECS,
+            )),
+            handshake_timeout: Duration::from_secs(env_u64(
+                "NAIPES_HANDSHAKE_TIMEOUT_SECS",
+                DEFAULT_HANDSHAKE_TIMEOUT_SECS,
             )),
             resume_timeout: Duration::from_secs(env_u64(
                 "NAIPES_RESUME_TIMEOUT_SECS",
@@ -85,21 +93,13 @@ enum TlsMode {
 fn main() -> AppExit {
     let readiness = Arc::new(AtomicBool::new(false));
     let terminate = Arc::new(AtomicBool::new(false));
-    if let Err(error) = signal_hook::flag::register(signal_hook::consts::SIGTERM, terminate.clone())
-    {
-        warn!(
-            target: log_target::SERVER,
-            reason = %error,
-            "cannot install SIGTERM handler; container stops will not be graceful"
-        );
-    }
+    install_signal_handlers(&terminate);
     start_health_server(readiness.clone());
     App::new()
         .add_plugins((
             MinimalPlugins,
             multiplayer_log_plugin(LogRole::Server),
             WebSocketServerPlugin,
-            TerminalCtrlCHandlerPlugin,
         ))
         .insert_resource(Readiness(readiness))
         .insert_resource(TerminationSignal(terminate))
@@ -109,6 +109,35 @@ fn main() -> AppExit {
         .add_systems(Update, watch_termination_signal)
         .add_observer(log_server_opened)
         .run()
+}
+
+/// Routes `SIGINT` and `SIGTERM` into the same graceful-shutdown flag.
+///
+/// A second signal aborts immediately, which keeps `Ctrl+C` twice as the way
+/// out if the Bevy loop ever stops running. Both signals share one path so the
+/// readiness flag is always lowered before the process exits.
+fn install_signal_handlers(terminate: &Arc<AtomicBool>) {
+    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        // Registered first so it only fires once the flag is already set.
+        if let Err(error) =
+            signal_hook::flag::register_conditional_shutdown(signal, 1, terminate.clone())
+        {
+            warn!(
+                target: log_target::SERVER,
+                signal,
+                reason = %error,
+                "cannot install the forced-shutdown handler"
+            );
+        }
+        if let Err(error) = signal_hook::flag::register(signal, terminate.clone()) {
+            warn!(
+                target: log_target::SERVER,
+                signal,
+                reason = %error,
+                "cannot install the graceful-shutdown handler; stops will not be graceful"
+            );
+        }
+    }
 }
 
 fn open_server(mut commands: Commands, mut exit: MessageWriter<AppExit>) {
@@ -193,6 +222,12 @@ fn load_identity_from_files(cert_path: &str, key_path: &str) -> Result<Identity,
     Ok(Identity::new(cert_chain, key))
 }
 
+/// Serves the health endpoints, one thread per request.
+///
+/// Every socket gets read and write deadlines and the number of concurrent
+/// requests is capped: a client that opens a connection and never speaks must
+/// not be able to stop an orchestrator from reading `/healthz`, because that
+/// would restart a perfectly healthy process and destroy the in-memory match.
 fn start_health_server(readiness: Arc<AtomicBool>) {
     let port = std::env::var("NAIPES_HEALTH_PORT")
         .ok()
@@ -216,14 +251,45 @@ fn start_health_server(readiness: Arc<AtomicBool>) {
             port,
             "health listener ready"
         );
+        let in_flight = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            handle_health_request(&mut stream, readiness.load(Ordering::Relaxed));
+            if in_flight.load(Ordering::Relaxed) >= MAX_HEALTH_REQUESTS_IN_FLIGHT {
+                warn!(
+                    target: log_target::SERVER,
+                    port,
+                    in_flight = in_flight.load(Ordering::Relaxed),
+                    "health request refused; too many concurrent connections"
+                );
+                continue;
+            }
+            in_flight.fetch_add(1, Ordering::Relaxed);
+            let readiness = readiness.clone();
+            let request_slot = in_flight.clone();
+            let spawned = std::thread::Builder::new()
+                .name("naipes-health".to_owned())
+                .spawn(move || {
+                    handle_health_request(&mut stream, readiness.load(Ordering::Relaxed));
+                    request_slot.fetch_sub(1, Ordering::Relaxed);
+                });
+            if spawned.is_err() {
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+                warn!(
+                    target: log_target::SERVER,
+                    port,
+                    "cannot spawn a thread for a health request"
+                );
+            }
         }
     });
 }
 
 fn handle_health_request(stream: &mut std::net::TcpStream, ready: bool) {
+    if stream.set_read_timeout(Some(HEALTH_IO_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(HEALTH_IO_TIMEOUT)).is_err()
+    {
+        return;
+    }
     let mut buffer = [0u8; 4096];
     let Ok(count) = stream.read(&mut buffer) else {
         return;
@@ -248,11 +314,21 @@ fn handle_health_request(stream: &mut std::net::TcpStream, ready: bool) {
     );
 }
 
-fn watch_termination_signal(signal: Res<TerminationSignal>, mut exit: MessageWriter<AppExit>) {
+/// Turns a signal into a graceful exit.
+///
+/// Readiness drops first so a load balancer or an orchestrator stops sending
+/// new connections while the process is on its way out; `/healthz` keeps
+/// answering until the listener actually closes.
+fn watch_termination_signal(
+    signal: Res<TerminationSignal>,
+    readiness: Res<Readiness>,
+    mut exit: MessageWriter<AppExit>,
+) {
     if signal.0.load(Ordering::Relaxed) {
+        readiness.0.store(false, Ordering::Relaxed);
         info!(
             target: log_target::SERVER,
-            reason = "sigterm",
+            reason = "signal",
             "shutting down gracefully"
         );
         exit.write(AppExit::Success);
@@ -291,6 +367,7 @@ fn register_clients(
         let connection = ConnectionId(runtime.next_connection_id);
         runtime.next_connection_id = runtime.next_connection_id.saturating_add(1);
         runtime.entities.insert(connection, entity);
+        runtime.core.accept(connection);
         commands.entity(entity).insert(NetworkPeer(connection));
         info!(
             target: log_target::SESSION,
@@ -464,6 +541,31 @@ mod tests {
             .self_signed(&key_pair)
             .expect("certificate should sign");
         (certificate.pem(), key_pair.serialize_pem())
+    }
+
+    #[test]
+    fn a_termination_signal_lowers_readiness_before_exiting() {
+        let readiness = Arc::new(AtomicBool::new(true));
+        let terminate = Arc::new(AtomicBool::new(false));
+        let mut app = App::new();
+        app.add_message::<AppExit>()
+            .insert_resource(Readiness(readiness.clone()))
+            .insert_resource(TerminationSignal(terminate.clone()))
+            .add_systems(Update, watch_termination_signal);
+
+        app.update();
+        assert!(
+            readiness.load(Ordering::Relaxed),
+            "readiness stays up while no signal arrived"
+        );
+
+        terminate.store(true, Ordering::Relaxed);
+        app.update();
+
+        assert!(
+            !readiness.load(Ordering::Relaxed),
+            "a load balancer must see 503 before the process goes away"
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ los clientes de Windows, Linux, Android y navegador/WASM.
 | `NAIPES_TLS_PLAIN` | — | `1`/`true`/`yes` sirve WebSocket sin cifrar (loopback tras proxy). |
 | `NAIPES_HEALTH_PORT` | `25571` | Puerto del endpoint HTTP de salud. |
 | `NAIPES_MESSAGE_TIMEOUT_SECS` | `20` | Cierra conexiones que no envían mensajes (pings lo evitan). |
+| `NAIPES_HANDSHAKE_TIMEOUT_SECS` | `10` | Cierra conexiones que no envían su `Hello`. |
 | `NAIPES_RESUME_TIMEOUT_SECS` | `60` | Ventana de reanudación de un asiento caído. |
 
 Si no se configuran certificados ni `NAIPES_TLS_PLAIN`, el servidor genera una
@@ -41,7 +42,9 @@ pero no ambos, el arranque falla con un error claro.
 
 En navegador la URL se toma de `?server=wss://…`, y si falta, se usa el
 mismo origen (`https://` → `wss://<host>`). El default `wss://localhost:25570`
-queda para desarrollo local.
+queda para desarrollo local. El nombre de jugador se elige con `?name=…`; sin
+él, el cliente web se llama `Jugador web`. Ambos parámetros se decodifican, de
+modo que un enlace compartido con `?server=wss%3A%2F%2F…` funciona.
 
 ### Validación TLS del cliente
 
@@ -104,6 +107,7 @@ Restart=on-failure
 Environment=NAIPES_SERVER_PORT=25570
 Environment=NAIPES_HEALTH_PORT=25571
 Environment=NAIPES_RESUME_TIMEOUT_SECS=60
+Environment=NAIPES_HANDSHAKE_TIMEOUT_SECS=10
 # Con TLS directo en lugar de proxy:
 # Environment=NAIPES_TLS_CERT=/etc/letsencrypt/live/truco.ejemplo.com/fullchain.pem
 # Environment=NAIPES_TLS_KEY=/etc/letsencrypt/live/truco.ejemplo.com/privkey.pem
@@ -135,7 +139,12 @@ y usar `NAIPES_TLS_CERT`/`NAIPES_TLS_KEY` (recordar quitar `NAIPES_TLS_PLAIN`).
 | Ruta | Respuesta | Significado |
 |---|---|---|
 | `GET /healthz` | `200` | El proceso está vivo. |
-| `GET /readyz` | `200` / `503` | Listo para aceptar cuando el listener WebSocket está bindeado. |
+| `GET /readyz` | `200` / `503` | Listo para aceptar cuando el listener WebSocket está bindeado. Vuelve a `503` al recibir `SIGINT`/`SIGTERM`, antes de que el proceso salga. |
+
+Cada petición de salud se atiende en su propio hilo, con deadline de lectura y
+escritura de 2 segundos y un máximo de 32 peticiones concurrentes: una conexión
+ociosa no puede impedir que el orquestador lea el estado y reinicie un proceso
+sano.
 
 ## Hosting del cliente WASM
 
@@ -162,5 +171,8 @@ NAIPES_RESUME_TIMEOUT_SECS=3 NAIPES_MESSAGE_TIMEOUT_SECS=60 \
 NAIPES_SERVER_URL=wss://<host> cargo run --release -p naipes_server --example full_match
 ```
 
-Los builds incompatibles se rechazan en el handshake con
-`incompatible_client` y el cliente muestra la razón en la mesa.
+Un cliente de otro juego o de otra versión de protocolo se rechaza en el
+handshake con `incompatible_client` y el cliente muestra la razón en la mesa.
+El `build_version` del `Hello` se registra en los logs pero todavía no decide
+compatibilidad: mantener el mismo build entre clientes sigue siendo una
+convención operativa.

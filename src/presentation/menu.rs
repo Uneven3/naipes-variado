@@ -193,20 +193,10 @@ fn multiplayer_server_url() -> String {
     }
     #[cfg(target_family = "wasm")]
     {
-        query_param_server()
+        uneven_multiplayer_bevy::web::query_parameter("server")
             .or_else(web_same_origin_server)
             .unwrap_or_else(|| "wss://localhost:25570".to_owned())
     }
-}
-
-#[cfg(target_family = "wasm")]
-fn query_param_server() -> Option<String> {
-    let query = web_sys::window()?.location().search().ok()?;
-    query
-        .trim_start_matches('?')
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find_map(|(key, value)| (key == "server").then(|| value.to_owned()))
 }
 
 #[cfg(target_family = "wasm")]
@@ -224,6 +214,11 @@ fn multiplayer_display_name() -> String {
     }
     #[cfg(target_family = "wasm")]
     {
-        "Jugador web".to_owned()
+        // Without this, two people playing from a browser are indistinguishable
+        // in the roster, the scoreboard and the presence notices.
+        uneven_multiplayer_bevy::web::query_parameter("name")
+            .map(|name| name.trim().to_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Jugador web".to_owned())
     }
 }

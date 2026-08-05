@@ -1,3 +1,12 @@
+//! Opens two real WebSocket sessions, plays one authoritative action and
+//! checks that closing a client pauses the match for the other one.
+//!
+//! Run the dev server first:
+//! ```text
+//! cargo run -p naipes_server
+//! cargo run -p naipes_server --example two_clients
+//! ```
+
 use aeronet::io::Session;
 use aeronet_websocket::client::{WebSocketClient, WebSocketClientPlugin};
 use bevy::prelude::*;
@@ -12,15 +21,22 @@ use uneven_multiplayer_protocol::{
     log_target,
 };
 
+/// Local index of a smoke client. It says nothing about the seat: the server
+/// assigns seats in handshake arrival order, which is a race between two
+/// connections opened at the same time, so every assertion below keys off the
+/// `player_id` the server sent in `Welcome`.
 #[derive(Component, Debug, Clone, Copy)]
-struct SmokeClient(usize);
+struct SmokeClient {
+    index: usize,
+    player_id: Option<PlayerId>,
+}
 
 #[derive(Resource)]
 struct SmokeState {
     sent_play: bool,
     revision_two_seen: [bool; 2],
     roster_seen: [bool; 2],
-    second_client_closed: bool,
+    closed_player: Option<PlayerId>,
     peer_disconnect_seen: bool,
     timeout: Timer,
 }
@@ -31,7 +47,7 @@ impl Default for SmokeState {
             sent_play: false,
             revision_two_seen: [false; 2],
             roster_seen: [false; 2],
-            second_client_closed: false,
+            closed_player: None,
             peer_disconnect_seen: false,
             timeout: Timer::from_seconds(10.0, TimerMode::Once),
         }
@@ -57,7 +73,10 @@ fn connect_clients(mut commands: Commands) {
     for index in 0..2 {
         let config = client_tls_config(&target);
         commands
-            .spawn(SmokeClient(index))
+            .spawn(SmokeClient {
+                index,
+                player_id: None,
+            })
             .queue(WebSocketClient::connect(config, target.clone()));
     }
 }
@@ -68,7 +87,7 @@ fn send_hello(mut clients: Query<(&SmokeClient, &mut Session), Added<Session>>) 
             game_id: TRUCO_GAME_ID.to_owned(),
             protocol_version: PROTOCOL_VERSION,
             build_version: "smoke-test".to_owned(),
-            display_name: format!("Smoke {}", client.0 + 1),
+            display_name: format!("Smoke {}", client.index + 1),
             resume_token: None,
         });
         let bytes = encode(&message).expect("smoke Hello should encode");
@@ -78,43 +97,46 @@ fn send_hello(mut clients: Query<(&SmokeClient, &mut Session), Added<Session>>) 
 
 fn exchange(
     mut commands: Commands,
-    mut clients: Query<(Entity, &SmokeClient, &mut Session)>,
+    mut clients: Query<(Entity, &mut SmokeClient, &mut Session)>,
     mut state: ResMut<SmokeState>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let mut second_client_entity = None;
-    for (entity, client, mut session) in &mut clients {
+    let mut second_client = None;
+    for (entity, mut client, mut session) in &mut clients {
         let incoming: Vec<_> = session.recv.drain(..).collect();
         for packet in incoming {
             let message: ServerMessage<TrucoView> =
                 decode(&packet.payload).expect("server message should decode");
             match message {
+                ServerMessage::Welcome { player_id, .. } => {
+                    client.player_id = Some(player_id);
+                }
                 ServerMessage::Roster { players } => {
-                    let names: Vec<_> = players
+                    let mut names: Vec<_> = players
                         .iter()
                         .map(|player| player.display_name.as_str())
                         .collect();
+                    names.sort_unstable();
                     if names == ["Smoke 1", "Smoke 2"] {
-                        state.roster_seen[client.0] = true;
+                        state.roster_seen[client.index] = true;
                     }
                 }
+                // Only the dealing player has legal actions on revision 1, and
+                // which local client that is depends on the seating race.
                 ServerMessage::Snapshot {
                     revision: Revision(1),
                     view,
-                } if client.0 == 0 && !state.sent_play => {
-                    let command = view
-                        .legal_actions
-                        .first()
-                        .copied()
-                        .expect("first player should have a legal action");
-                    let command = ClientMessage::Command {
-                        command_id: 1,
-                        expected_revision: Revision(1),
-                        command,
-                    };
-                    let bytes = encode(&command).expect("smoke command should encode");
-                    session.send.push(bytes.into());
-                    state.sent_play = true;
+                } if !state.sent_play => {
+                    if let Some(command) = view.legal_actions.first().copied() {
+                        let command = ClientMessage::Command {
+                            command_id: 1,
+                            expected_revision: Revision(1),
+                            command,
+                        };
+                        let bytes = encode(&command).expect("smoke command should encode");
+                        session.send.push(bytes.into());
+                        state.sent_play = true;
+                    }
                 }
                 ServerMessage::Snapshot {
                     revision: Revision(2),
@@ -125,12 +147,12 @@ fn exchange(
                         view.partida.ronda.manos[opponent.indice()].is_empty(),
                         "wire snapshot leaked the opponent hand"
                     );
-                    state.revision_two_seen[client.0] = true;
+                    state.revision_two_seen[client.index] = true;
                 }
                 ServerMessage::PeerConnection {
-                    player_id: PlayerId(1),
+                    player_id,
                     connected: false,
-                } if client.0 == 0 => {
+                } if state.closed_player == Some(player_id) => {
                     state.peer_disconnect_seen = true;
                 }
                 ServerMessage::Rejected { code, message, .. } => {
@@ -139,14 +161,15 @@ fn exchange(
                 _ => {}
             }
         }
-        if client.0 == 1 {
-            second_client_entity = Some(entity);
+        if client.index == 1 {
+            second_client = Some((entity, client.player_id));
         }
     }
-    if state.revision_two_seen.into_iter().all(|seen| seen) && !state.second_client_closed {
-        let entity = second_client_entity.expect("second smoke client should still exist");
+    if state.revision_two_seen.into_iter().all(|seen| seen) && state.closed_player.is_none() {
+        let (entity, player_id) = second_client.expect("second smoke client should still exist");
+        let player_id = player_id.expect("second smoke client should know its player id");
         commands.entity(entity).despawn();
-        state.second_client_closed = true;
+        state.closed_player = Some(player_id);
     }
     if state.roster_seen.into_iter().all(|seen| seen) && state.peer_disconnect_seen {
         info!(

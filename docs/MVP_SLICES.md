@@ -46,7 +46,11 @@ Todos los slices deben conservar estas condiciones:
 - una vista nunca revela información privada de otro asiento;
 - los eventos operativos tienen una categoría de log estable;
 - los errores esperables se muestran al jugador y no producen un panic;
-- los tests nativos, Clippy y la compilación WASM continúan pasando.
+- un error esperable devuelve el control al jugador; ninguna respuesta del
+  servidor deja la mesa esperando indefinidamente;
+- los tests nativos, Clippy y la compilación WASM continúan pasando;
+- los smoke tests son repetibles: ninguno depende del orden en que el servidor
+  asigna los asientos.
 
 ## Resumen
 
@@ -154,14 +158,22 @@ real.
   Encrypt en `docs/DEPLOY.md`;
 - `naipes_server --example full_match` juega una partida completa a 15 con una
   caída forzada y reanudación a mitad;
-- un build incompatible se rechaza en el handshake (`incompatible_client`) y el
-  cliente muestra la razón en la mesa.
+- un cliente de otro juego o de otra versión de protocolo se rechaza en el
+  handshake (`incompatible_client`) y el cliente muestra la razón en la mesa
+  (el `build_version` se registra pero todavía no decide compatibilidad);
+- una conexión que no completa el handshake se cierra por `handshake_timeout`;
+- un comando rechazado devuelve el control al jugador en lugar de congelar la
+  mesa;
+- los endpoints de salud resisten conexiones ociosas y `/readyz` baja a 503 al
+  recibir la señal de apagado;
+- los tres ejemplos, los tests, Clippy y la compilación WASM corren en CI
+  (`.github/workflows/ci.yml`), con `two_clients` repetido para descartar la
+  carrera de asientos.
 
 **Pendiente de validación en dispositivo real:** la matriz manual de
 Windows/Android/navegador (conexión, turno, reconexión, salida, layout, touch y
-suspensión) requiere equipos físicos; las columnas automatizables de esa matriz
-(los tres ejemplos, tests y compilación WASM/Android) ya corren localmente en
-Linux.
+suspensión) requiere equipos físicos. La compilación Android sigue verificándose
+a mano, porque necesita el NDK.
 
 Al terminar este slice se puede etiquetar el **MVP remoto**.
 

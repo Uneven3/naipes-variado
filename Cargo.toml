@@ -25,7 +25,9 @@ path = "src/lib.rs"
 [[bin]]
 name = "naipes-bevy"
 path = "src/main.rs"
-test = false
+# `presentation` and `app_state` live in the binary, so it has to be built as a
+# test target or their tests never run.
+test = true
 
 [features]
 dev = ["bevy/dynamic_linking"]

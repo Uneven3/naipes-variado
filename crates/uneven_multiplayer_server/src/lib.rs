@@ -12,12 +12,15 @@ use uneven_multiplayer_protocol::{
 /// Timeouts that drive connection liveness and the resume window.
 ///
 /// `message_timeout` drops a connection that has not sent any message (Hello,
-/// command or heartbeat Ping) for this long. `resume_timeout` is how long a
-/// disconnected seat keeps its reserved slot and `resume_token` before the
-/// session is considered abandoned.
+/// command or heartbeat Ping) for this long. `handshake_timeout` is the much
+/// shorter budget a connection has to send its `Hello`: a transport that opens
+/// a socket and never speaks would otherwise hold resources forever.
+/// `resume_timeout` is how long a disconnected seat keeps its reserved slot and
+/// `resume_token` before the session is considered abandoned.
 #[derive(Debug, Clone, Copy)]
 pub struct MatchPolicy {
     pub message_timeout: Duration,
+    pub handshake_timeout: Duration,
     pub resume_timeout: Duration,
 }
 
@@ -25,6 +28,7 @@ impl Default for MatchPolicy {
     fn default() -> Self {
         Self {
             message_timeout: Duration::from_secs(20),
+            handshake_timeout: Duration::from_secs(10),
             resume_timeout: Duration::from_secs(60),
         }
     }
@@ -116,6 +120,7 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
             max_players = descriptor.max_players,
             protocol_version = descriptor.protocol_version,
             message_timeout_ms = policy.message_timeout.as_millis(),
+            handshake_timeout_ms = policy.handshake_timeout.as_millis(),
             resume_timeout_ms = policy.resume_timeout.as_millis(),
             "authoritative match initialized"
         );
@@ -135,13 +140,25 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
         self.revision
     }
 
+    /// Registers a transport connection that has not spoken yet, so the
+    /// handshake budget starts counting from the moment it was accepted.
+    pub fn accept(&mut self, connection: ConnectionId) {
+        self.last_seen.insert(connection, self.now);
+        debug!(
+            target: log_target::SESSION,
+            connection_id = connection.0,
+            handshake_timeout_ms = self.policy.handshake_timeout.as_millis(),
+            "transport connection registered; waiting for the handshake"
+        );
+    }
+
     pub fn disconnect(&mut self, connection: ConnectionId) -> Vec<Delivery<G::View>> {
         self.last_seen.remove(&connection);
         let Some(player_id) = self.connections.remove(&connection) else {
             debug!(
                 target: log_target::SESSION,
                 connection_id = connection.0,
-                "ignored disconnect for an unknown connection"
+                "closed a connection that never completed its handshake"
             );
             return Vec::new();
         };
@@ -163,30 +180,50 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
     }
 
     /// Advances the match clock. Closes connections that stopped sending
-    /// heartbeats and logs the seats whose resume window elapsed, so later
-    /// resume attempts are rejected with a clear code.
+    /// heartbeats or never completed their handshake, and logs the seats whose
+    /// resume window elapsed, so later resume attempts are rejected with a
+    /// clear code.
     pub fn tick(&mut self, now: Instant) -> TickOutcome<G::View> {
         self.now = now;
-        let stale: Vec<ConnectionId> = self
-            .connections
-            .keys()
-            .copied()
-            .filter(|connection| {
-                self.last_seen
-                    .get(connection)
-                    .is_some_and(|last| now.duration_since(*last) > self.policy.message_timeout)
+        let mut stale: Vec<(ConnectionId, bool)> = self
+            .last_seen
+            .iter()
+            .filter_map(|(connection, last)| {
+                let handshaked = self.connections.contains_key(connection);
+                let budget = if handshaked {
+                    self.policy.message_timeout
+                } else {
+                    self.policy.handshake_timeout
+                };
+                (now.duration_since(*last) > budget).then_some((*connection, handshaked))
             })
             .collect();
+        // `last_seen` is a hash map: sort so drops, logs and deliveries keep a
+        // stable order between runs.
+        stale.sort_unstable_by_key(|(connection, _)| connection.0);
         let mut deliveries = Vec::new();
-        for connection in &stale {
-            warn!(
-                target: log_target::SESSION,
-                connection_id = connection.0,
-                message_timeout_ms = self.policy.message_timeout.as_millis(),
-                "connection dropped for heartbeat timeout"
-            );
+        for (connection, handshaked) in &stale {
+            if *handshaked {
+                warn!(
+                    target: log_target::SESSION,
+                    connection_id = connection.0,
+                    message_timeout_ms = self.policy.message_timeout.as_millis(),
+                    "connection dropped for heartbeat timeout"
+                );
+            } else {
+                warn!(
+                    target: log_target::SESSION,
+                    connection_id = connection.0,
+                    handshake_timeout_ms = self.policy.handshake_timeout.as_millis(),
+                    "connection dropped without completing the handshake"
+                );
+            }
             deliveries.extend(self.disconnect(*connection));
         }
+        let stale: Vec<ConnectionId> = stale
+            .into_iter()
+            .map(|(connection, _)| connection)
+            .collect();
         for slot in &mut self.players {
             if slot.resume_expired {
                 continue;
@@ -877,9 +914,39 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_that_never_says_hello_is_dropped_on_its_own_budget() {
+        let policy = MatchPolicy {
+            message_timeout: Duration::from_secs(60),
+            handshake_timeout: Duration::from_secs(5),
+            resume_timeout: Duration::from_secs(60),
+        };
+        let mut server = SingleMatchServer::<CounterGame>::with_policy(policy);
+        let start = Instant::now();
+        server.tick(start);
+        server.accept(ConnectionId(10));
+        server.accept(ConnectionId(11));
+        server.handle(ConnectionId(11), hello("Alice"));
+
+        // The silent connection is past the handshake budget; the one that did
+        // speak still has the much longer message budget.
+        let outcome = server.tick(start + Duration::from_secs(7));
+
+        assert_eq!(outcome.dropped, vec![ConnectionId(10)]);
+        assert!(outcome.deliveries.is_empty());
+
+        let late = server.handle(ConnectionId(10), hello("Late"));
+        assert!(
+            late.iter()
+                .any(|delivery| matches!(delivery.message, ServerMessage::Welcome { .. })),
+            "a dropped pre-handshake connection may still join as a fresh player"
+        );
+    }
+
+    #[test]
     fn heartbeat_timeout_drops_stale_connection_and_pings_keep_others_alive() {
         let policy = MatchPolicy {
             message_timeout: Duration::from_secs(10),
+            handshake_timeout: Duration::from_secs(10),
             resume_timeout: Duration::from_secs(60),
         };
         let mut server = SingleMatchServer::<CounterGame>::with_policy(policy);

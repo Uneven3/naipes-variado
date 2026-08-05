@@ -117,7 +117,9 @@ La simulación incluye pruebas para:
 Comandos de verificación:
 
 ```bash
-cargo test -p naipes-bevy --lib
-cargo clippy -p naipes-bevy --lib -- -D warnings
-cargo check --release
+# --lib cubre sólo el modelo; sin el flag se agregan los tests de presentación,
+# que viven en el binario.
+cargo test -p naipes-bevy
+cargo clippy -p naipes-bevy --all-targets -- -D warnings
+cargo check -p naipes-bevy --release
 ```
