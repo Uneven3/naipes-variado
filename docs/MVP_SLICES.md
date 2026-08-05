@@ -160,7 +160,8 @@ real.
 **Pendiente de validación en dispositivo real:** la matriz manual de
 Windows/Android/navegador (conexión, turno, reconexión, salida, layout, touch y
 suspensión) requiere equipos físicos; las columnas automatizables de esa matriz
-(los tres ejemplos, tests y compilación WASM/Android) ya corren en CI.
+(los tres ejemplos, tests y compilación WASM/Android) ya corren localmente en
+Linux.
 
 Al terminar este slice se puede etiquetar el **MVP remoto**.
 

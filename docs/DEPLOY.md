@@ -38,8 +38,6 @@ pero no ambos, el arranque falla con un error claro.
 | `NAIPES_SERVER_URL` | `wss://127.0.0.1:25570` | URL del servidor en Windows/Linux (en Android se fija en build-time). |
 | `NAIPES_TLS_INSECURE` | — | `1`/`true`/`yes` omite la validación de certificados (solo desarrollo). |
 | `NAIPES_PLAYER_NAME` | `Jugador` | Nombre de jugador en escritorio. |
-| `NAIPES_MESSAGE_TIMEOUT_SECS` | (server) | Ver tabla del servidor. |
-| `NAIPES_RESUME_TIMEOUT_SECS` | (server) | Ver tabla del servidor. |
 
 En navegador la URL se toma de `?server=wss://…`, y si falta, se usa el
 mismo origen (`https://` → `wss://<host>`). El default `wss://localhost:25570`

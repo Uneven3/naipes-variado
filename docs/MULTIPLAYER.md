@@ -64,8 +64,10 @@ red.
 
 ### `naipes_server`
 
-Es un `App` headless con `MinimalPlugins`. Abre un servidor TLS, traduce cada
-entidad de sesión a un `ConnectionId` y entrega mensajes al núcleo común.
+Es un `App` headless con `MinimalPlugins`. Abre el listener WebSocket (TLS
+directo con PEM, `ws://` por loopback o autofirmado de desarrollo, según la
+configuración), traduce cada entidad de sesión a un `ConnectionId` y entrega
+mensajes al núcleo común.
 
 ### Adaptador de Truco
 
