@@ -11,6 +11,18 @@ aeronet = "0.21"
 aeronet_websocket = { version = "0.21", features = ["client", "server"] }
 bevy = { workspace = true }
 naipes-bevy = { path = "../.." }
+rustls-pemfile = "2"
+signal-hook = "0.3"
 uneven_multiplayer_bevy = { path = "../uneven_multiplayer_bevy" }
 uneven_multiplayer_protocol = { path = "../uneven_multiplayer_protocol" }
 uneven_multiplayer_server = { path = "../uneven_multiplayer_server" }
+
+[dev-dependencies]
+rcgen = "0.13"
+
+[[bin]]
+name = "naipes_server"
+path = "src/main.rs"
+
+[features]
+dev = ["bevy/dynamic_linking"]

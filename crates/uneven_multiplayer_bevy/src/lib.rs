@@ -1,4 +1,5 @@
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use aeronet::io::{
     Session,
@@ -168,6 +169,7 @@ pub enum ConnectionStatus {
     Handshaking,
     Waiting,
     Connected,
+    Reconnecting,
     Rejected,
 }
 
@@ -194,7 +196,21 @@ pub struct MultiplayerClient<V: Send + Sync + 'static> {
     outbox: Vec<Vec<u8>>,
     hello_sent: bool,
     disconnect_requested: bool,
+    reconnect_attempt: u32,
+    reconnect_wait: Option<Timer>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
+    last_ping_sent_at: Duration,
+    pending_ping: Option<(u64, Duration)>,
+    next_ping_nonce: u64,
+    last_pong_at: Option<Duration>,
+    last_rtt: Option<Duration>,
 }
+
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 impl<V: Send + Sync + 'static> Default for MultiplayerClient<V> {
     fn default() -> Self {
@@ -214,6 +230,15 @@ impl<V: Send + Sync + 'static> Default for MultiplayerClient<V> {
             outbox: Vec::new(),
             hello_sent: false,
             disconnect_requested: false,
+            reconnect_attempt: 0,
+            reconnect_wait: None,
+            ping_interval: PING_INTERVAL,
+            pong_timeout: PONG_TIMEOUT,
+            last_ping_sent_at: Duration::ZERO,
+            pending_ping: None,
+            next_ping_nonce: 1,
+            last_pong_at: None,
+            last_rtt: None,
         }
     }
 }
@@ -236,6 +261,19 @@ impl<V: Send + Sync + 'static> MultiplayerClient<V> {
         self.hello_sent = false;
         self.disconnect_requested = false;
         self.outbox.clear();
+        self.resume_token = None;
+        self.player_id = None;
+        self.seat_id = None;
+        self.revision = Revision::default();
+        self.players = Vec::new();
+        self.peer_change_id = 0;
+        self.next_command_id = 1;
+        self.reconnect_attempt = 0;
+        self.reconnect_wait = None;
+        self.pending_ping = None;
+        self.last_ping_sent_at = Duration::ZERO;
+        self.last_pong_at = None;
+        self.last_rtt = None;
     }
 
     pub fn disconnect(&mut self) {
@@ -248,8 +286,37 @@ impl<V: Send + Sync + 'static> MultiplayerClient<V> {
             revision = self.revision.0,
             "client requested to leave multiplayer session"
         );
+        if self.status == ConnectionStatus::Reconnecting {
+            self.status = ConnectionStatus::Disconnected;
+            self.reconnect_wait = None;
+        }
+        self.resume_token = None;
         self.disconnect_requested = true;
         self.outbox.clear();
+    }
+
+    /// Abandons a session deliberately and stops any automatic reconnect.
+    pub fn quit(&mut self) {
+        self.disconnect();
+    }
+
+    /// Retries the reconnect now, resetting the backoff to its initial delay.
+    pub fn retry_reconnect(&mut self) {
+        if self.status != ConnectionStatus::Reconnecting {
+            return;
+        }
+        self.reconnect_attempt = 0;
+        self.reconnect_wait = None;
+        self.last_error = None;
+        info!(
+            target: log_target::SESSION,
+            "manual reconnect requested by the player"
+        );
+    }
+
+    /// Number of reconnect attempts launched since the session was lost.
+    pub fn reconnect_attempt(&self) -> u32 {
+        self.reconnect_attempt
     }
 
     pub fn player(&self, player_id: PlayerId) -> Option<&PlayerInfo> {
@@ -321,6 +388,7 @@ where
                 Update,
                 (
                     begin_connection::<V>,
+                    heartbeat::<C, V>,
                     exchange_messages::<C, V>,
                     end_connection::<V>,
                 )
@@ -329,13 +397,41 @@ where
     }
 }
 
-fn begin_connection<V: Send + Sync + 'static>(
+fn begin_connection<V>(
     mut commands: Commands,
+    time: Res<Time>,
     mut client: ResMut<MultiplayerClient<V>>,
     endpoints: Query<Entity, With<aeronet::io::SessionEndpoint>>,
-) {
-    if client.status != ConnectionStatus::Connecting || !endpoints.is_empty() {
+) where
+    V: Send + Sync + 'static,
+{
+    if client.disconnect_requested {
         return;
+    }
+    let reconnecting = client.status == ConnectionStatus::Reconnecting;
+    if client.status != ConnectionStatus::Connecting && !reconnecting {
+        return;
+    }
+    if !endpoints.is_empty() {
+        return;
+    }
+    if reconnecting {
+        let ready = match &mut client.reconnect_wait {
+            Some(timer) => {
+                timer.tick(time.delta());
+                timer.is_finished()
+            }
+            None => true,
+        };
+        if !ready {
+            return;
+        }
+        client.reconnect_attempt = client.reconnect_attempt.saturating_add(1);
+        info!(
+            target: log_target::SESSION,
+            attempt = client.reconnect_attempt,
+            "reconnect attempt starting"
+        );
     }
     let Some(settings) = &client.settings else {
         client.status = ConnectionStatus::Rejected;
@@ -348,7 +444,7 @@ fn begin_connection<V: Send + Sync + 'static>(
     };
 
     #[cfg(not(target_family = "wasm"))]
-    let config = ClientConfig::builder().with_no_cert_validation();
+    let config = client_tls_config(&settings.server_url);
     #[cfg(target_family = "wasm")]
     let config = ClientConfig;
 
@@ -360,13 +456,135 @@ fn begin_connection<V: Send + Sync + 'static>(
         target: log_target::SESSION,
         server_url = %settings.server_url,
         game_id = %settings.game_id,
+        reconnecting,
         "transport connection started"
     );
     client.status = ConnectionStatus::Handshaking;
 }
 
+/// How a native client negotiates the TLS layer for a given server URL.
+///
+/// `ws://` URLs connect without encryption (for a loopback server behind a
+/// TLS-terminating proxy). Loopback and `wss://` URLs skip certificate
+/// validation only in development: loopback hosts always do (they serve
+/// self-signed certificates), and `NAIPES_TLS_INSECURE=1` forces it for any
+/// host. Everything else validates against the WebPKI roots bundled with
+/// `webpki-roots`, which also works on platforms without a usable native
+/// store (Android).
+#[cfg(not(target_family = "wasm"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientTlsMode {
+    Encryption,
+    NoCertValidation,
+    WebPkiRoots,
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn client_tls_mode_with(server_url: &str, insecure_override: bool) -> ClientTlsMode {
+    if server_url.starts_with("ws://") {
+        ClientTlsMode::Encryption
+    } else if insecure_override || is_loopback_url(server_url) {
+        ClientTlsMode::NoCertValidation
+    } else {
+        ClientTlsMode::WebPkiRoots
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn client_tls_mode(server_url: &str) -> ClientTlsMode {
+    let insecure = std::env::var("NAIPES_TLS_INSECURE")
+        .ok()
+        .is_some_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+    client_tls_mode_with(server_url, insecure)
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn client_tls_config(server_url: &str) -> ClientConfig {
+    match client_tls_mode(server_url) {
+        ClientTlsMode::Encryption => ClientConfig::builder().with_no_encryption(),
+        ClientTlsMode::NoCertValidation => ClientConfig::builder().with_no_cert_validation(),
+        ClientTlsMode::WebPkiRoots => {
+            let mut roots = aeronet_websocket::rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let rustls_config = aeronet_websocket::rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            ClientConfig::builder().with_tls_config(rustls_config)
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn is_loopback_url(server_url: &str) -> bool {
+    let without_scheme = server_url
+        .strip_prefix("wss://")
+        .or_else(|| server_url.strip_prefix("ws://"))
+        .unwrap_or(server_url);
+    let host = if let Some(rest) = without_scheme.strip_prefix('[') {
+        rest.split_once(']')
+            .map_or(without_scheme, |(inside, _)| inside)
+    } else {
+        without_scheme
+            .split(['/', ':'])
+            .next()
+            .unwrap_or(without_scheme)
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+fn heartbeat<C, V>(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut client: ResMut<MultiplayerClient<V>>,
+    sessions: Query<(Entity, &Session), With<aeronet::io::SessionEndpoint>>,
+) where
+    C: Serialize + Send + Sync + 'static,
+    V: Send + Sync + 'static,
+{
+    if !matches!(
+        client.status,
+        ConnectionStatus::Handshaking | ConnectionStatus::Waiting | ConnectionStatus::Connected
+    ) {
+        return;
+    }
+    let Ok((entity, _)) = sessions.single() else {
+        return;
+    };
+    let now = time.elapsed();
+    if let Some((nonce, sent_at)) = client.pending_ping
+        && now.saturating_sub(sent_at) > client.pong_timeout
+    {
+        warn!(
+            target: log_target::SESSION,
+            nonce,
+            timeout_ms = client.pong_timeout.as_millis(),
+            "pong timeout; forcing transport reset"
+        );
+        commands.trigger(Disconnect::new(entity, "pong timeout"));
+        client.pending_ping = None;
+        return;
+    }
+    if client.pending_ping.is_none()
+        && now.saturating_sub(client.last_ping_sent_at) >= client.ping_interval
+    {
+        let nonce = client.next_ping_nonce;
+        client.next_ping_nonce = client.next_ping_nonce.saturating_add(1);
+        if let Ok(bytes) = encode(&ClientMessage::<C>::Ping { nonce }) {
+            client.outbox.push(bytes);
+        }
+        client.pending_ping = Some((nonce, now));
+        client.last_ping_sent_at = now;
+        trace!(
+            target: log_target::SESSION,
+            nonce,
+            "heartbeat ping queued"
+        );
+    }
+}
+
 fn exchange_messages<C, V>(
     mut client: ResMut<MultiplayerClient<V>>,
+    time: Res<Time>,
     mut sessions: Query<&mut Session>,
 ) where
     C: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
@@ -375,6 +593,7 @@ fn exchange_messages<C, V>(
     let Ok(mut session) = sessions.single_mut() else {
         return;
     };
+    let now = time.elapsed();
     if !client.hello_sent {
         let Some(settings) = &client.settings else {
             return;
@@ -444,7 +663,7 @@ fn exchange_messages<C, V>(
                     bytes = payload.len(),
                     "decoded frame"
                 );
-                apply_server_message(&mut client, message);
+                apply_server_message(&mut client, message, now);
             }
             Err(error) => {
                 client.last_error = Some(format!("Invalid server message: {error}"));
@@ -476,6 +695,7 @@ fn end_connection<V: Send + Sync + 'static>(
 fn apply_server_message<V: Send + Sync + 'static>(
     client: &mut MultiplayerClient<V>,
     message: ServerMessage<V>,
+    now: Duration,
 ) {
     match message {
         ServerMessage::Welcome {
@@ -488,6 +708,11 @@ fn apply_server_message<V: Send + Sync + 'static>(
             client.seat_id = Some(seat_id);
             client.resume_token = Some(resume_token);
             client.status = ConnectionStatus::Waiting;
+            client.last_error = None;
+            client.reconnect_attempt = 0;
+            client.reconnect_wait = None;
+            client.pending_ping = None;
+            client.last_pong_at = Some(now);
             info!(
                 target: log_target::SESSION,
                 player_id = player_id.0,
@@ -542,6 +767,9 @@ fn apply_server_message<V: Send + Sync + 'static>(
             client.view = Some(view);
             client.status = ConnectionStatus::Connected;
             client.last_error = None;
+            client.reconnect_wait = None;
+            client.pending_ping = None;
+            client.last_pong_at = Some(now);
             debug!(
                 target: log_target::CLIENT,
                 player_id = client.player_id.map(|id| id.0),
@@ -565,11 +793,18 @@ fn apply_server_message<V: Send + Sync + 'static>(
                 reason = %message,
                 "server rejected request"
             );
+            if command_id.is_none() {
+                client.status = ConnectionStatus::Rejected;
+                client.reconnect_wait = None;
+                info!(
+                    target: log_target::SESSION,
+                    rejection_code = %code,
+                    "session rejected; automatic reconnect stopped"
+                );
+            }
             client.last_error = Some(message);
         }
-        ServerMessage::Pong { nonce } => {
-            trace!(target: log_target::SESSION, nonce, "pong received");
-        }
+        ServerMessage::Pong { nonce } => client.handle_pong(nonce, now),
     }
 }
 
@@ -584,25 +819,53 @@ fn on_disconnected<V: Send + Sync + 'static>(
             revision = client.revision.0,
             "client left multiplayer session"
         );
+        client.status = ConnectionStatus::Disconnected;
+        client.reconnect_wait = None;
+        client.last_error = None;
     } else {
         warn!(
             target: log_target::SESSION,
             player_id = client.player_id.map(|id| id.0),
             revision = client.revision.0,
-            "transport disconnected unexpectedly"
+            attempt = client.reconnect_attempt,
+            "transport disconnected unexpectedly; scheduling reconnect"
         );
-    }
-    client.status = ConnectionStatus::Disconnected;
-    client.view = None;
-    if client.disconnect_requested {
+        client.status = ConnectionStatus::Reconnecting;
+        client.view = None;
         client.last_error = None;
-    } else {
-        client
-            .last_error
-            .get_or_insert_with(|| "Connection closed".to_owned());
+        client.pending_ping = None;
+        client.outbox.clear();
+        client.reconnect_wait = Some(Timer::from_seconds(
+            backoff_delay(client.reconnect_attempt).as_secs_f32(),
+            TimerMode::Once,
+        ));
     }
     client.disconnect_requested = false;
     client.hello_sent = false;
+}
+
+fn backoff_delay(attempt: u32) -> Duration {
+    let seconds = BACKOFF_INITIAL.as_secs_f32() * 2f32.powi(attempt as i32);
+    Duration::from_secs_f32(seconds.min(BACKOFF_MAX.as_secs_f32()))
+}
+
+impl<V: Send + Sync + 'static> MultiplayerClient<V> {
+    fn handle_pong(&mut self, nonce: u64, now: Duration) {
+        if let Some((pending_nonce, sent_at)) = self.pending_ping
+            && pending_nonce == nonce
+        {
+            let rtt = now.saturating_sub(sent_at);
+            info!(
+                target: log_target::SESSION,
+                nonce,
+                rtt_ms = rtt.as_millis(),
+                "pong received"
+            );
+            self.last_rtt = Some(rtt);
+            self.pending_ping = None;
+        }
+        self.last_pong_at = Some(now);
+    }
 }
 
 #[cfg(test)]
@@ -628,6 +891,7 @@ mod client_tests {
                     },
                 ],
             },
+            Duration::ZERO,
         );
         apply_server_message(
             &mut client,
@@ -635,6 +899,7 @@ mod client_tests {
                 player_id: PlayerId(1),
                 connected: false,
             },
+            Duration::ZERO,
         );
 
         assert_eq!(
@@ -674,5 +939,157 @@ mod client_tests {
         assert_eq!(client.status, ConnectionStatus::Disconnected);
         assert!(client.last_error.is_none());
         assert!(app.world().get_entity(endpoint).is_err());
+    }
+
+    #[test]
+    fn session_rejection_stops_retrying_and_marks_the_status_as_rejected() {
+        let mut client = MultiplayerClient::<()> {
+            status: ConnectionStatus::Reconnecting,
+            reconnect_wait: Some(Timer::from_seconds(2.0, TimerMode::Once)),
+            ..Default::default()
+        };
+
+        apply_server_message(
+            &mut client,
+            ServerMessage::Rejected {
+                command_id: None,
+                code: "resume_token_expired".to_owned(),
+                message: "The resume window elapsed".to_owned(),
+                current_revision: Revision(3),
+            },
+            Duration::ZERO,
+        );
+
+        assert_eq!(client.status, ConnectionStatus::Rejected);
+        assert_eq!(
+            client.last_error.as_deref(),
+            Some("The resume window elapsed")
+        );
+        assert!(client.reconnect_wait.is_none());
+    }
+
+    #[test]
+    fn connect_starts_a_clean_session_without_a_resume_token() {
+        let mut client = MultiplayerClient::<()> {
+            resume_token: Some("abc".to_owned()),
+            player_id: Some(PlayerId(0)),
+            revision: Revision(9),
+            status: ConnectionStatus::Reconnecting,
+            reconnect_attempt: 4,
+            ..Default::default()
+        };
+
+        client.connect(ClientSettings {
+            server_url: "wss://example.test".to_owned(),
+            game_id: "test".to_owned(),
+            build_version: "0.1.0".to_owned(),
+            display_name: "Alice".to_owned(),
+        });
+
+        assert!(client.resume_token.is_none());
+        assert!(client.player_id.is_none());
+        assert_eq!(client.revision, Revision::default());
+        assert_eq!(client.status, ConnectionStatus::Connecting);
+        assert_eq!(client.reconnect_attempt, 0);
+    }
+
+    #[test]
+    fn pong_matching_the_pending_nonce_reports_rtt_and_clears_it() {
+        let mut client = MultiplayerClient::<()> {
+            pending_ping: Some((7, Duration::from_secs(2))),
+            ..Default::default()
+        };
+
+        client.handle_pong(7, Duration::from_secs(2) + Duration::from_millis(50));
+
+        assert!(client.pending_ping.is_none());
+        assert_eq!(client.last_rtt, Some(Duration::from_millis(50)));
+        assert_eq!(
+            client.last_pong_at,
+            Some(Duration::from_secs(2) + Duration::from_millis(50))
+        );
+    }
+
+    #[test]
+    fn disconnect_cancels_a_scheduled_reconnect() {
+        let mut client = MultiplayerClient::<()> {
+            status: ConnectionStatus::Reconnecting,
+            reconnect_wait: Some(Timer::from_seconds(4.0, TimerMode::Once)),
+            ..Default::default()
+        };
+
+        client.disconnect();
+
+        assert_eq!(client.status, ConnectionStatus::Disconnected);
+        assert!(client.reconnect_wait.is_none());
+        assert!(client.resume_token.is_none());
+    }
+
+    #[test]
+    fn backoff_grows_with_attempts_and_caps_at_the_maximum() {
+        assert_eq!(backoff_delay(0), Duration::from_secs(1));
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(5), Duration::from_secs(30));
+        assert_eq!(backoff_delay(20), Duration::from_secs(30));
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tls_config_tests {
+    use super::*;
+
+    #[test]
+    fn loopback_hosts_are_detected_with_and_without_port() {
+        for url in [
+            "wss://127.0.0.1:25570",
+            "wss://127.0.0.1",
+            "wss://localhost:25570",
+            "ws://localhost",
+            "wss://[::1]:25570",
+        ] {
+            assert!(is_loopback_url(url), "{url} should be loopback");
+        }
+        for url in ["wss://example.com", "wss://10.0.0.5:25570"] {
+            assert!(!is_loopback_url(url), "{url} should not be loopback");
+        }
+    }
+
+    #[test]
+    fn real_urls_validate_by_default_and_plain_urls_disable_encryption() {
+        assert_eq!(
+            client_tls_mode_with("wss://example.com", false),
+            ClientTlsMode::WebPkiRoots
+        );
+        assert_eq!(
+            client_tls_mode_with("wss://10.0.0.5:25570", false),
+            ClientTlsMode::WebPkiRoots
+        );
+        assert_eq!(
+            client_tls_mode_with("ws://example.com", false),
+            ClientTlsMode::Encryption
+        );
+    }
+
+    #[test]
+    fn loopback_and_insecure_override_skip_certificate_validation() {
+        assert_eq!(
+            client_tls_mode_with("wss://127.0.0.1:25570", false),
+            ClientTlsMode::NoCertValidation
+        );
+        assert_eq!(
+            client_tls_mode_with("wss://localhost:25570", false),
+            ClientTlsMode::NoCertValidation
+        );
+        assert_eq!(
+            client_tls_mode_with("wss://example.com", true),
+            ClientTlsMode::NoCertValidation
+        );
+    }
+
+    #[test]
+    fn webpki_config_for_a_real_url_builds_without_panicking() {
+        let config = client_tls_config("wss://example.com");
+        let _ = config;
     }
 }

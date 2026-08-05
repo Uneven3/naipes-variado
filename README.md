@@ -86,10 +86,11 @@ NAIPES_PLAYER_NAME=Alice cargo run -p naipes-bevy
 NAIPES_PLAYER_NAME=Bob cargo run -p naipes-bevy
 ```
 
-El cliente nativo usa por defecto `wss://127.0.0.1:25570`. Se puede cambiar
-con `NAIPES_SERVER_URL`. El certificado autofirmado se acepta únicamente en
-clientes nativos de desarrollo; navegador/WASM requiere un certificado
-público confiable.
+El cliente nativo usa por defecto `wss://127.0.0.1:25570` y la valida sólo en
+hosts loopback; contra un servidor remoto valida los certificados. En
+navegador, la URL se toma de `?server=wss://…`, del mismo origen, o del
+fallback de desarrollo. El despliegue (certificados, Caddy, systemd, Docker y
+WASM) está en [Despliegue](docs/DEPLOY.md).
 
 Los logs multiplayer arrancan en perfil `normal` y se filtran por contexto:
 
@@ -98,11 +99,35 @@ UNEVEN_MP_LOG=session,command cargo run -p naipes_server
 UNEVEN_MP_LOG=wire cargo run -p naipes-bevy
 ```
 
+El servidor cierra conexiones que dejan de enviar mensajes y reserva el asiento
+de quien se cae para que pueda reconectarse y continuar. La ventana de
+reanudación y el timeout de mensajes se configuran por entorno:
+
+```bash
+NAIPES_RESUME_TIMEOUT_SECS=60 NAIPES_MESSAGE_TIMEOUT_SECS=20 cargo run -p naipes_server
+```
+
+El cliente reintenta solo con backoff acotado, muestra `Reconectando · intento
+N…` con botones `Reintentar` y `Menú`, y rota su token al reanudar. El escenario
+completo de caída y reingreso se comprueba con:
+
+```bash
+NAIPES_RESUME_TIMEOUT_SECS=3 NAIPES_MESSAGE_TIMEOUT_SECS=60 cargo run -p naipes_server
+cargo run -p naipes_server --example reconnect
+```
+
+Una partida completa a 15 con caída forzada y reanudación a mitad se juega con:
+
+```bash
+NAIPES_RESUME_TIMEOUT_SECS=3 NAIPES_MESSAGE_TIMEOUT_SECS=60 cargo run -p naipes_server
+cargo run -p naipes_server --example full_match
+```
+
 Perfiles, categorías, campos y configuración para WASM están documentados en
 [Multiplayer](docs/MULTIPLAYER.md#debug-y-logs).
 
-El estado del MVP y los próximos incrementos —reconexión, despliegue público,
-host LAN, descubrimiento local y validación con cuatro jugadores— están en
+El estado del MVP y los próximos incrementos —host LAN, descubrimiento local y
+validación con cuatro jugadores— están en
 [Roadmap de MVP multiplayer](docs/MVP_SLICES.md).
 
 ## Verificación
@@ -114,6 +139,8 @@ cargo clippy -p naipes-bevy -p uneven_multiplayer_protocol \
   -p uneven_multiplayer_server -p uneven_multiplayer_bevy -p naipes_server \
   --all-targets -- -D warnings
 cargo check -p naipes-bevy --target wasm32-unknown-unknown
+# Android (requiere el NDK y su toolchain en CC_aarch64_linux_android/AR_...):
+cargo check -p naipes-bevy --target aarch64-linux-android
 ```
 
 Documentación:
@@ -121,6 +148,7 @@ Documentación:
 - [Reglas implementadas y decisiones pendientes](docs/RULES.md)
 - [Arquitectura](docs/ARCHITECTURE.md)
 - [Multiplayer](docs/MULTIPLAYER.md)
+- [Despliegue del MVP remoto](docs/DEPLOY.md)
 - [Slices verticales del MVP](docs/MVP_SLICES.md)
 
 ## Licencia

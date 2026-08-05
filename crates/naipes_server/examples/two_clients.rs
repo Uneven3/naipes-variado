@@ -1,10 +1,11 @@
 use aeronet::io::Session;
-use aeronet_websocket::client::{ClientConfig, WebSocketClient, WebSocketClientPlugin};
+use aeronet_websocket::client::{WebSocketClient, WebSocketClientPlugin};
 use bevy::prelude::*;
 use naipes_bevy::{
     model::Accion,
     network::{TRUCO_GAME_ID, TrucoView},
 };
+use uneven_multiplayer_bevy::client_tls_config;
 use uneven_multiplayer_bevy::logging::{LogRole, multiplayer_log_plugin};
 use uneven_multiplayer_protocol::{
     ClientMessage, Hello, PROTOCOL_VERSION, PlayerId, Revision, ServerMessage, decode, encode,
@@ -54,7 +55,7 @@ fn connect_clients(mut commands: Commands) {
     let target =
         std::env::var("NAIPES_SERVER_URL").unwrap_or_else(|_| "wss://127.0.0.1:25570".to_owned());
     for index in 0..2 {
-        let config = ClientConfig::builder().with_no_cert_validation();
+        let config = client_tls_config(&target);
         commands
             .spawn(SmokeClient(index))
             .queue(WebSocketClient::connect(config, target.clone()));

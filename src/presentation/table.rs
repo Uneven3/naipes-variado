@@ -12,7 +12,7 @@ use crate::{
     network::TrucoView,
     presentation::{
         layout::{LayoutClass, UiLayout},
-        theme::{self, ButtonPalette, CREAM, FELT, FELT_DARK, GOLD},
+        theme::{self, ButtonPalette, CREAM, FELT, FELT_DARK, GOLD, RED},
     },
 };
 
@@ -50,6 +50,9 @@ pub struct GameRuntime {
     player_names: [String; 2],
     network_revision: u64,
     network_peer_change_id: u64,
+    reconnecting: bool,
+    reconnect_attempt: u32,
+    network_failed: Option<String>,
 }
 
 impl GameRuntime {
@@ -72,6 +75,9 @@ impl GameRuntime {
             player_names: ["Vos".to_owned(), "IA".to_owned()],
             network_revision: 0,
             network_peer_change_id: 0,
+            reconnecting: false,
+            reconnect_attempt: 0,
+            network_failed: None,
         }
     }
 
@@ -95,6 +101,9 @@ impl GameRuntime {
             player_names: ["Jugador 1".to_owned(), "Jugador 2".to_owned()],
             network_revision: 0,
             network_peer_change_id: 0,
+            reconnecting: false,
+            reconnect_attempt: 0,
+            network_failed: None,
         }
     }
 
@@ -166,6 +175,7 @@ pub(super) struct GameAction(pub Accion);
 pub(super) enum NavAction {
     Menu,
     Reiniciar,
+    Reintentar,
 }
 
 type GameButtonQuery<'w, 's> = Query<
@@ -237,6 +247,10 @@ pub fn handle_game_buttons(
                     }
                     dirty.0 = true;
                 }
+                NavAction::Reintentar => {
+                    multiplayer.retry_reconnect();
+                    dirty.0 = true;
+                }
             }
         }
     }
@@ -257,6 +271,33 @@ pub fn sync_multiplayer(
     mut dirty: ResMut<UiDirty>,
 ) {
     if !runtime.online {
+        return;
+    }
+
+    runtime.reconnect_attempt = multiplayer.reconnect_attempt();
+    runtime.reconnecting = multiplayer.status == ConnectionStatus::Reconnecting;
+    runtime.network_failed = (multiplayer.status == ConnectionStatus::Rejected)
+        .then(|| multiplayer.last_error.clone().unwrap_or_default());
+
+    if runtime.reconnecting {
+        runtime.flow = Flow::Red;
+        let message = format!(
+            "Reconectando · intento {}…",
+            runtime.reconnect_attempt.max(1)
+        );
+        if runtime.mensaje != message {
+            runtime.mensaje = message;
+            dirty.0 = true;
+        }
+        return;
+    }
+    if let Some(error) = runtime.network_failed.clone() {
+        runtime.flow = Flow::Red;
+        let message = format!("Conexión rechazada: {error}");
+        if runtime.mensaje != message {
+            runtime.mensaje = message;
+            dirty.0 = true;
+        }
         return;
     }
 
@@ -312,6 +353,7 @@ pub fn sync_multiplayer(
             ConnectionStatus::Handshaking => "Negociando protocolo…",
             ConnectionStatus::Waiting => "Esperando al segundo jugador…",
             ConnectionStatus::Connected => "Preparando la partida…",
+            ConnectionStatus::Reconnecting => "Reconectando…",
             ConnectionStatus::Rejected => "Conexión rechazada",
         };
         let message = multiplayer
@@ -824,6 +866,34 @@ fn spawn_actions(root: &mut ChildSpawnerCommands, runtime: &GameRuntime, layout:
         BackgroundColor(FELT_DARK),
     ))
     .with_children(|bar| {
+        if runtime.reconnecting {
+            bar.spawn(theme::text(
+                format!(
+                    "Reconectando · intento {}",
+                    runtime.reconnect_attempt.max(1)
+                ),
+                layout.font(17.0),
+                CREAM,
+            ));
+            theme::spawn_button(
+                bar,
+                NavAction::Reintentar,
+                "Reintentar",
+                ButtonPalette::PRIMARY,
+                layout,
+            );
+            theme::spawn_button(bar, NavAction::Menu, "Menú", ButtonPalette::NEUTRAL, layout);
+            return;
+        }
+        if let Some(error) = &runtime.network_failed {
+            bar.spawn(theme::text(
+                format!("No se pudo reconectar: {error}"),
+                layout.font(16.0),
+                RED,
+            ));
+            theme::spawn_button(bar, NavAction::Menu, "Menú", ButtonPalette::NEUTRAL, layout);
+            return;
+        }
         if let Some(ganador) = runtime.partida.ganador {
             bar.spawn(theme::text(
                 format!("¡{} gana la partida!", runtime.player_name(ganador)),
@@ -1065,7 +1135,7 @@ fn describir_premios(partida: &Partida, premios: &[Premio]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{header_name, peer_presence_message};
+    use super::*;
 
     #[test]
     fn peer_presence_messages_explain_pause_and_resume() {
@@ -1087,5 +1157,51 @@ mod tests {
             "JUGADOR NÚME…"
         );
         assert_eq!(header_name("Francisco", 7), "FRANCIS…");
+    }
+
+    #[test]
+    fn reconnecting_status_pauses_the_board_and_shows_the_attempt() {
+        let mut app = App::new();
+        app.insert_resource(GameRuntime::new_online())
+            .insert_resource(MultiplayerClient::<TrucoView>::default())
+            .insert_resource(UiDirty(false))
+            .add_systems(Update, sync_multiplayer);
+        {
+            let mut client = app
+                .world_mut()
+                .resource_mut::<MultiplayerClient<TrucoView>>();
+            client.status = ConnectionStatus::Reconnecting;
+        }
+
+        app.update();
+
+        let runtime = app.world().resource::<GameRuntime>();
+        assert!(runtime.reconnecting);
+        assert_eq!(runtime.reconnect_attempt, 0);
+        assert!(runtime.mensaje.contains("intento 1"));
+        assert!(matches!(runtime.flow, Flow::Red));
+    }
+
+    #[test]
+    fn rejected_session_stops_reconnecting_and_shows_the_reason() {
+        let mut app = App::new();
+        app.insert_resource(GameRuntime::new_online())
+            .insert_resource(MultiplayerClient::<TrucoView>::default())
+            .insert_resource(UiDirty(false))
+            .add_systems(Update, sync_multiplayer);
+        {
+            let mut client = app
+                .world_mut()
+                .resource_mut::<MultiplayerClient<TrucoView>>();
+            client.status = ConnectionStatus::Rejected;
+            client.last_error = Some("The resume window elapsed".to_owned());
+        }
+
+        app.update();
+
+        let runtime = app.world().resource::<GameRuntime>();
+        assert!(runtime.network_failed.is_some());
+        assert!(runtime.mensaje.contains("Conexión rechazada"));
+        assert!(matches!(runtime.flow, Flow::Red));
     }
 }

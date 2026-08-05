@@ -16,7 +16,16 @@ uneven_multiplayer_server = { path = "crates/uneven_multiplayer_server" }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
+web-sys = { workspace = true, features = ["Location", "Window"] }
 
 [lib]
 name = "naipes_bevy"
 path = "src/lib.rs"
+
+[[bin]]
+name = "naipes-bevy"
+path = "src/main.rs"
+test = false
+
+[features]
+dev = ["bevy/dynamic_linking"]

@@ -186,12 +186,35 @@ pub fn handle_menu_buttons(
 fn multiplayer_server_url() -> String {
     #[cfg(not(target_family = "wasm"))]
     {
-        std::env::var("NAIPES_SERVER_URL").unwrap_or_else(|_| "wss://127.0.0.1:25570".to_owned())
+        std::env::var("NAIPES_SERVER_URL")
+            .ok()
+            .or_else(|| option_env!("NAIPES_SERVER_URL").map(str::to_owned))
+            .unwrap_or_else(|| "wss://127.0.0.1:25570".to_owned())
     }
     #[cfg(target_family = "wasm")]
     {
-        "wss://localhost:25570".to_owned()
+        query_param_server()
+            .or_else(web_same_origin_server)
+            .unwrap_or_else(|| "wss://localhost:25570".to_owned())
     }
+}
+
+#[cfg(target_family = "wasm")]
+fn query_param_server() -> Option<String> {
+    let query = web_sys::window()?.location().search().ok()?;
+    query
+        .trim_start_matches('?')
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find_map(|(key, value)| (key == "server").then(|| value.to_owned()))
+}
+
+#[cfg(target_family = "wasm")]
+fn web_same_origin_server() -> Option<String> {
+    let location = web_sys::window()?.location();
+    let protocol = location.protocol().ok()?;
+    let host = location.host().ok()?;
+    (protocol == "https:").then(|| format!("wss://{host}"))
 }
 
 fn multiplayer_display_name() -> String {

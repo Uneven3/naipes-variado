@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use rand::Rng;
 use serde::{Serialize, de::DeserializeOwned};
@@ -7,6 +8,27 @@ use uneven_multiplayer_protocol::{
     ClientMessage, ConnectionId, GameDescriptor, PlayerId, PlayerInfo, Revision, SeatId,
     ServerMessage, log_target,
 };
+
+/// Timeouts that drive connection liveness and the resume window.
+///
+/// `message_timeout` drops a connection that has not sent any message (Hello,
+/// command or heartbeat Ping) for this long. `resume_timeout` is how long a
+/// disconnected seat keeps its reserved slot and `resume_token` before the
+/// session is considered abandoned.
+#[derive(Debug, Clone, Copy)]
+pub struct MatchPolicy {
+    pub message_timeout: Duration,
+    pub resume_timeout: Duration,
+}
+
+impl Default for MatchPolicy {
+    fn default() -> Self {
+        Self {
+            message_timeout: Duration::from_secs(20),
+            resume_timeout: Duration::from_secs(60),
+        }
+    }
+}
 
 pub trait AuthoritativeGame: Send + Sync + 'static {
     type Command: Clone + Serialize + DeserializeOwned + Send + Sync + 'static;
@@ -47,11 +69,25 @@ struct PlayerSlot {
     resume_token: String,
     connection: Option<ConnectionId>,
     last_command_id: Option<u64>,
+    disconnected_at: Option<Instant>,
+    resume_expired: bool,
+}
+
+/// Result of advancing the match clock. `deliveries` go to still-connected
+/// peers; `dropped` lists the connections that were closed by the policy so
+/// the transport layer can release their resources.
+#[derive(Debug, Clone)]
+pub struct TickOutcome<V> {
+    pub deliveries: Vec<Delivery<V>>,
+    pub dropped: Vec<ConnectionId>,
 }
 
 pub struct SingleMatchServer<G: AuthoritativeGame> {
     descriptor: GameDescriptor,
+    policy: MatchPolicy,
+    now: Instant,
     connections: HashMap<ConnectionId, PlayerId>,
+    last_seen: HashMap<ConnectionId, Instant>,
     players: Vec<PlayerSlot>,
     game: Option<G>,
     revision: Revision,
@@ -65,6 +101,10 @@ impl<G: AuthoritativeGame> Default for SingleMatchServer<G> {
 
 impl<G: AuthoritativeGame> SingleMatchServer<G> {
     pub fn new() -> Self {
+        Self::with_policy(MatchPolicy::default())
+    }
+
+    pub fn with_policy(policy: MatchPolicy) -> Self {
         let descriptor = G::descriptor();
         debug_assert!(
             descriptor.min_players > 0 && descriptor.min_players <= descriptor.max_players
@@ -75,11 +115,16 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
             min_players = descriptor.min_players,
             max_players = descriptor.max_players,
             protocol_version = descriptor.protocol_version,
+            message_timeout_ms = policy.message_timeout.as_millis(),
+            resume_timeout_ms = policy.resume_timeout.as_millis(),
             "authoritative match initialized"
         );
         Self {
             descriptor,
+            policy,
+            now: Instant::now(),
             connections: HashMap::new(),
+            last_seen: HashMap::new(),
             players: Vec::new(),
             game: None,
             revision: Revision::default(),
@@ -91,6 +136,7 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
     }
 
     pub fn disconnect(&mut self, connection: ConnectionId) -> Vec<Delivery<G::View>> {
+        self.last_seen.remove(&connection);
         let Some(player_id) = self.connections.remove(&connection) else {
             debug!(
                 target: log_target::SESSION,
@@ -101,6 +147,7 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
         };
         if let Some(slot) = self.players.iter_mut().find(|slot| slot.id == player_id) {
             slot.connection = None;
+            slot.disconnected_at = Some(self.now);
         }
         info!(
             target: log_target::SESSION,
@@ -115,11 +162,61 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
         })
     }
 
+    /// Advances the match clock. Closes connections that stopped sending
+    /// heartbeats and logs the seats whose resume window elapsed, so later
+    /// resume attempts are rejected with a clear code.
+    pub fn tick(&mut self, now: Instant) -> TickOutcome<G::View> {
+        self.now = now;
+        let stale: Vec<ConnectionId> = self
+            .connections
+            .keys()
+            .copied()
+            .filter(|connection| {
+                self.last_seen
+                    .get(connection)
+                    .is_some_and(|last| now.duration_since(*last) > self.policy.message_timeout)
+            })
+            .collect();
+        let mut deliveries = Vec::new();
+        for connection in &stale {
+            warn!(
+                target: log_target::SESSION,
+                connection_id = connection.0,
+                message_timeout_ms = self.policy.message_timeout.as_millis(),
+                "connection dropped for heartbeat timeout"
+            );
+            deliveries.extend(self.disconnect(*connection));
+        }
+        for slot in &mut self.players {
+            if slot.resume_expired {
+                continue;
+            }
+            if slot
+                .disconnected_at
+                .is_some_and(|at| now.duration_since(at) > self.policy.resume_timeout)
+            {
+                slot.resume_expired = true;
+                warn!(
+                    target: log_target::SESSION,
+                    player_id = slot.id.0,
+                    seat_id = slot.seat.0,
+                    resume_timeout_ms = self.policy.resume_timeout.as_millis(),
+                    "resume window elapsed; the seat is abandoned"
+                );
+            }
+        }
+        TickOutcome {
+            deliveries,
+            dropped: stale,
+        }
+    }
+
     pub fn handle(
         &mut self,
         connection: ConnectionId,
         message: ClientMessage<G::Command>,
     ) -> Vec<Delivery<G::View>> {
+        self.last_seen.insert(connection, self.now);
         trace!(
             target: log_target::WIRE,
             connection_id = connection.0,
@@ -133,10 +230,21 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
                 expected_revision,
                 command,
             } => self.handle_command(connection, command_id, expected_revision, command),
-            ClientMessage::Ping { nonce } => vec![Delivery {
-                recipient: connection,
-                message: ServerMessage::Pong { nonce },
-            }],
+            ClientMessage::Ping { nonce } => {
+                if self.connections.contains_key(&connection) {
+                    vec![Delivery {
+                        recipient: connection,
+                        message: ServerMessage::Pong { nonce },
+                    }]
+                } else {
+                    self.reject(
+                        connection,
+                        None,
+                        "session_dropped",
+                        "This session is no longer active; reconnect to resume",
+                    )
+                }
+            }
         }
     }
 
@@ -179,15 +287,42 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
             );
         }
 
-        if let Some(token) = hello.resume_token
-            && let Some(index) = self
+        if let Some(token) = hello.resume_token {
+            let Some(index) = self
                 .players
                 .iter()
                 .position(|slot| slot.resume_token == token)
-        {
+            else {
+                return self.reject(
+                    connection,
+                    None,
+                    "resume_token_invalid",
+                    "This session token is not valid; start a new match",
+                );
+            };
             let player_id = self.players[index].id;
-            if let Some(old_connection) = self.players[index].connection.replace(connection) {
-                self.connections.remove(&old_connection);
+            if self.players[index].resume_expired
+                || self.players[index]
+                    .disconnected_at
+                    .is_some_and(|at| self.now.duration_since(at) > self.policy.resume_timeout)
+            {
+                self.players[index].resume_expired = true;
+                return self.reject(
+                    connection,
+                    None,
+                    "resume_token_expired",
+                    "The resume window elapsed; this seat is no longer reserved",
+                );
+            }
+            {
+                let slot = &mut self.players[index];
+                if let Some(old_connection) = slot.connection.replace(connection) {
+                    self.connections.remove(&old_connection);
+                    self.last_seen.remove(&old_connection);
+                }
+                slot.disconnected_at = None;
+                slot.resume_expired = false;
+                slot.resume_token = new_resume_token();
             }
             self.connections.insert(connection, player_id);
             info!(
@@ -237,6 +372,8 @@ impl<G: AuthoritativeGame> SingleMatchServer<G> {
             resume_token: new_resume_token(),
             connection: Some(connection),
             last_command_id: None,
+            disconnected_at: None,
+            resume_expired: false,
         });
         self.connections.insert(connection, player_id);
         info!(
@@ -652,5 +789,127 @@ mod tests {
             ServerMessage::Rejected { code, .. } if code == "stale_revision"
         )));
         assert_eq!(server.revision(), Revision(2));
+    }
+
+    fn hello_with_token(name: &str, token: &str) -> ClientMessage<i32> {
+        ClientMessage::Hello(Hello {
+            game_id: "counter".to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+            build_version: "test".to_owned(),
+            display_name: name.to_owned(),
+            resume_token: Some(token.to_owned()),
+        })
+    }
+
+    fn welcome_token(deliveries: &[Delivery<CounterView>]) -> Option<String> {
+        deliveries
+            .iter()
+            .find_map(|delivery| match &delivery.message {
+                ServerMessage::Welcome { resume_token, .. } => Some(resume_token.clone()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn resume_within_window_rotates_token_and_rejects_the_previous_one() {
+        let mut server = SingleMatchServer::<CounterGame>::new();
+        let start = Instant::now();
+        server.tick(start);
+        server.handle(ConnectionId(10), hello("Alice"));
+        let started = server.handle(ConnectionId(11), hello("Bob"));
+        let first_token = welcome_token(&started).expect("Bob should receive a resume token");
+
+        server.tick(start + Duration::from_secs(1));
+        let resumed = server.handle(ConnectionId(12), hello_with_token("Bob", &first_token));
+        let rotated = welcome_token(&resumed).expect("resume should rotate the token");
+        assert_ne!(rotated, first_token);
+        assert!(resumed.iter().any(|delivery| matches!(
+            delivery.message,
+            ServerMessage::Snapshot {
+                revision: Revision(1),
+                ..
+            }
+        )));
+
+        let stale = server.handle(ConnectionId(13), hello_with_token("Bob", &first_token));
+        assert!(stale.iter().any(|delivery| matches!(
+            &delivery.message,
+            ServerMessage::Rejected { code, .. } if code == "resume_token_invalid"
+        )));
+    }
+
+    #[test]
+    fn resume_after_the_window_elapses_is_rejected() {
+        let mut server = SingleMatchServer::<CounterGame>::new();
+        let start = Instant::now();
+        server.tick(start);
+        server.handle(ConnectionId(10), hello("Alice"));
+        let started = server.handle(ConnectionId(11), hello("Bob"));
+        let token = welcome_token(&started).expect("Bob should receive a resume token");
+
+        server.tick(start + Duration::from_secs(1));
+        server.disconnect(ConnectionId(11));
+        server.tick(start + Duration::from_secs(90));
+
+        let late = server.handle(ConnectionId(12), hello_with_token("Bob", &token));
+        assert!(late.iter().any(|delivery| matches!(
+            &delivery.message,
+            ServerMessage::Rejected { code, .. } if code == "resume_token_expired"
+        )));
+    }
+
+    #[test]
+    fn unknown_resume_token_is_rejected_instead_of_joining_as_new_player() {
+        let mut server = SingleMatchServer::<CounterGame>::new();
+        server.handle(ConnectionId(10), hello("Alice"));
+
+        let deliveries = server.handle(ConnectionId(11), hello_with_token("Eve", "deadbeef"));
+
+        assert!(deliveries.iter().any(|delivery| matches!(
+            &delivery.message,
+            ServerMessage::Rejected { code, .. } if code == "resume_token_invalid"
+        )));
+        assert!(
+            !deliveries
+                .iter()
+                .any(|delivery| matches!(delivery.message, ServerMessage::Welcome { .. }))
+        );
+    }
+
+    #[test]
+    fn heartbeat_timeout_drops_stale_connection_and_pings_keep_others_alive() {
+        let policy = MatchPolicy {
+            message_timeout: Duration::from_secs(10),
+            resume_timeout: Duration::from_secs(60),
+        };
+        let mut server = SingleMatchServer::<CounterGame>::with_policy(policy);
+        let start = Instant::now();
+        server.tick(start);
+        server.handle(ConnectionId(10), hello("Alice"));
+        server.handle(ConnectionId(11), hello("Bob"));
+
+        server.tick(start + Duration::from_secs(5));
+        server.handle(ConnectionId(11), ClientMessage::<i32>::Ping { nonce: 1 });
+        let outcome = server.tick(start + Duration::from_secs(14));
+
+        assert_eq!(outcome.dropped, vec![ConnectionId(10)]);
+        assert!(outcome.deliveries.iter().any(|delivery| matches!(
+            &delivery.message,
+            ServerMessage::PeerConnection {
+                player_id: PlayerId(0),
+                connected: false
+            } if delivery.recipient == ConnectionId(11)
+        )));
+
+        let pong = server.handle(ConnectionId(11), ClientMessage::<i32>::Ping { nonce: 2 });
+        assert!(
+            pong.iter()
+                .any(|delivery| matches!(delivery.message, ServerMessage::Pong { nonce: 2 }))
+        );
+        let zombie = server.handle(ConnectionId(10), ClientMessage::<i32>::Ping { nonce: 3 });
+        assert!(zombie.iter().any(|delivery| matches!(
+            &delivery.message,
+            ServerMessage::Rejected { code, .. } if code == "session_dropped"
+        )));
     }
 }

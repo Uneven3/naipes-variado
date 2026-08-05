@@ -13,5 +13,8 @@ bevy = { workspace = true }
 serde = { workspace = true }
 uneven_multiplayer_protocol = { path = "../uneven_multiplayer_protocol" }
 
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+webpki-roots = "0.26"
+
 [target.'cfg(target_family = "wasm")'.dependencies]
 web-sys = { workspace = true, features = ["Location", "Window"] }
